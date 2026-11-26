@@ -399,8 +399,12 @@ function ensureMapSize() {
   return ok;
 }
 
-map.on('style.load', () => { applyProjection(); enhanceBasemap(); ensureMapSize(); });
-map.on('load', ensureMapSize);
+map.on('style.load', () => { applyProjection(); enhanceBasemap(); ensureMapSize(); if (typeof ensureGlobeSafeLayers === 'function') ensureGlobeSafeLayers(); if (typeof render === 'function' && S.doc) render(); });
+map.on('load', () => {
+  ensureMapSize();
+  if (typeof ensureGlobeSafeLayers === 'function') ensureGlobeSafeLayers();
+  if (typeof render === 'function' && S.doc) render();
+});
 map.on('idle', ensureMapSize);
 map.once('load', () => {
   const canvas = map.getCanvas && map.getCanvas();
@@ -421,6 +425,13 @@ map.on('zoom', () => { S.zoom = map.getZoom(); });
 map.on('render', () => { if (S._lastSpriteFrame) paintAircraftSprites(); });
 S.jumpTo = (opts) => { try { map.jumpTo(opts); } catch (_) {} };
 S._map = map;
+
+map.on('click', (e) => {
+  const list = (S._lastSpriteFrame && S._lastSpriteFrame.ac) || [];
+  if (!list.length || !e || !e.point) return;
+  const hit = pickAircraftAtPoint(e.point.x, e.point.y, list);
+  if (hit) selectFlight(hit.label, false);
+});
 
 map.on('dragstart', () => {
   if (S.follow) {
@@ -587,10 +598,22 @@ function currentAircraftList() {
     return now.map(a => {
       const b = by[a.icao];
       if (!b || a.lat == null || b.lat == null) return a;
+      const gapNm = haversineNm(a.lat, a.lon, b.lat, b.lon);
+      /* A gap bigger than ~80 NM is missing coverage, not a 10s hop — don't cut a straight line. */
+      if (gapNm > 80) return a;
+      let lat = lerp(a.lat, b.lat, frac);
+      let lon = lerp(a.lon, b.lon, frac);
+      if (gapNm > 2) {
+        const gc = greatCirclePath(a.lon, a.lat, b.lon, b.lat, 12);
+        const f = frac * (gc.length - 1);
+        const i = Math.min(gc.length - 2, Math.max(0, Math.floor(f)));
+        const u = f - i;
+        lon = lerp(gc[i][0], gc[i + 1][0], u);
+        lat = lerp(gc[i][1], gc[i + 1][1], u);
+      }
       return {
         ...a,
-        lat: lerp(a.lat, b.lat, frac),
-        lon: lerp(a.lon, b.lon, frac),
+        lat, lon,
         alt: (a.alt != null && b.alt != null) ? lerp(a.alt, b.alt, frac) : (b.alt ?? a.alt),
         gs: (a.gs != null && b.gs != null) ? lerp(a.gs, b.gs, frac) : (b.gs ?? a.gs),
         trk: lerpAngle(a.trk, b.trk, frac),
@@ -667,19 +690,67 @@ function clearAircraftSprites() {
   ctx.clearRect(0, 0, c.width, c.height);
 }
 
-function projectAircraft(a) {
-  /* Project with the same viewport as deck.gl layers so icons sit on routes and glow rings.
-     MapLibre map.project diverges from deck on a pitched globe. */
-  const z = 0;
+function isGlobeProjection() {
   try {
-    const deckInst = S._overlay && S._overlay._deck;
-    const vp = deckInst && typeof deckInst.getViewports === 'function' && deckInst.getViewports()[0];
-    if (vp && typeof vp.project === 'function') {
-      const p = vp.project([a.lon, a.lat, z]);
-      if (p && Number.isFinite(p[0]) && Number.isFinite(p[1])) return { x: p[0], y: p[1] };
+    if (S.webgl && S.webgl.projection === 'globe') return true;
+    if (map && typeof map.getProjection === 'function') {
+      const p = map.getProjection();
+      if (p && (p.type === 'globe' || p === 'globe')) return true;
     }
   } catch (_) {}
-  try { return map.project([a.lon, a.lat]); } catch (_) { return null; }
+  return !!(typeof $ === 'function' && $('globe') && $('globe').checked);
+}
+
+function isLocationOnGlobeFront(lon, lat) {
+  try {
+    const tr = map.transform;
+    if (tr && typeof tr.isLocationOccluded === 'function') {
+      if (tr.isLocationOccluded(new maplibregl.LngLat(lon, lat))) return false;
+    }
+  } catch (_) {}
+  return true;
+}
+
+function projectAircraft(a) {
+  /* MapLibre map.project places points on the globe surface. deck.gl's default
+     viewport is Web Mercator and, with MapboxOverlay interleaved:false, projects
+     far-side traffic into one off-globe billboard clump. */
+  if (!a || a.lon == null || a.lat == null) return null;
+  if (isGlobeProjection() && !isLocationOnGlobeFront(a.lon, a.lat)) return null;
+  try {
+    const p = map.project([a.lon, a.lat]);
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return null;
+    if (isGlobeProjection()) {
+      try {
+        const back = map.unproject([p.x, p.y]);
+        if (back && haversineNm(a.lat, a.lon, back.lat, back.lng) > 120) return null;
+      } catch (_) {}
+    }
+    return { x: p.x, y: p.y };
+  } catch (_) {
+    return null;
+  }
+}
+
+function aircraftMarkerPolicy(acCount, zoom) {
+  const useDots = zoom < 4.2 || (acCount > 400 && zoom < 5.2) || (acCount > 1500 && zoom < 5.5) || (acCount > 2000 && zoom < 6);
+  let scale = 1;
+  if (zoom < 7.2) scale = Math.max(0.28, Math.min(1, (zoom - 4.2) / 3.0));
+  return { useDots, scale };
+}
+
+function pickAircraftAtPoint(x, y, list) {
+  let best = null, bestD = 24;
+  const zoom = (map.getZoom && map.getZoom()) || 4;
+  const thresh = zoom < 4.2 ? 12 : 24;
+  bestD = thresh;
+  for (const a of list || []) {
+    const p = projectAircraft(a);
+    if (!p) continue;
+    const d = Math.hypot(p.x - x, p.y - y);
+    if (d <= bestD) { bestD = d; best = a; }
+  }
+  return best;
 }
 
 function drawTintedSprite(ctx, img, mapping, size, fill, outline) {
@@ -726,59 +797,97 @@ function paintAircraftSprites() {
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
   if (!frame || !frame.ac || !frame.ac.length) return;
+  const { ac, emSet, watchSet, pulse, sizes, useDots, showLabels } = frame;
   const img = S.iconAtlasImage;
-  if (!img || !img.complete || !img.naturalWidth) return;
-  const { ac, emSet, watchSet, pulse, sizes } = frame;
+  if (!useDots && (!img || !img.complete || !img.naturalWidth)) return;
   const bearing = (map.getBearing && map.getBearing()) || 0;
+  const zoom = (map.getZoom && map.getZoom()) || 4;
+  const scale = (sizes && sizes.scale) || 1;
   for (const a of ac) {
     if (a.lon == null || a.lat == null) continue;
     const p = projectAircraft(a);
     if (!p || p.x < -48 || p.y < -48 || p.x > w + 48 || p.y > h + 48) continue;
-    const kind = iconKind(a);
-    const mapping = AC_ICON_MAPPING[kind];
-    if (!mapping) continue;
     const isSel = a.label === S.sel;
     const isEm = emSet.has(a.label);
-    const size = isSel ? sizes.sizeSel : isEm ? sizes.sizeEmg * pulse : sizes.sizeDefault;
-    const col = acIconColor(a, isEm, isSel, watchSet.has(a.label));
+    const isWatch = watchSet.has(a.label);
+    const col = acIconColor(a, isEm, isSel, isWatch);
     const fill = `rgb(${col[0]},${col[1]},${col[2]})`;
     ctx.save();
     ctx.translate(p.x, p.y);
-    if (isSel || isEm || watchSet.has(a.label)) {
-      const r = size * 0.9 * (isEm ? pulse : 1);
-      const g = ctx.createRadialGradient(0, 0, Math.max(1, size * 0.22), 0, 0, r);
-      if (isEm) {
-        g.addColorStop(0, 'rgba(239,68,68,0.18)');
-        g.addColorStop(0.55, 'rgba(239,68,68,0.45)');
-        g.addColorStop(1, 'rgba(239,68,68,0)');
-      } else if (isSel) {
-        g.addColorStop(0, 'rgba(0,229,255,0.12)');
-        g.addColorStop(0.55, 'rgba(0,229,255,0.4)');
-        g.addColorStop(1, 'rgba(0,229,255,0)');
-      } else {
-        g.addColorStop(0, 'rgba(250,204,21,0.12)');
-        g.addColorStop(0.55, 'rgba(250,204,21,0.38)');
-        g.addColorStop(1, 'rgba(250,204,21,0)');
+    if (useDots) {
+      const r = isSel ? 4.4 : isEm ? 3.8 * pulse : 2.5;
+      if (isSel || isEm) {
+        ctx.beginPath();
+        ctx.arc(0, 0, r + 3, 0, Math.PI * 2);
+        ctx.strokeStyle = isEm ? 'rgba(239,68,68,0.95)' : 'rgba(0,229,255,0.9)';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
       }
-      ctx.fillStyle = g;
       ctx.beginPath();
       ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fillStyle = fill;
       ctx.fill();
-      ctx.beginPath();
-      ctx.arc(0, 0, r * 0.72, 0, Math.PI * 2);
-      ctx.strokeStyle = isEm ? 'rgba(239,68,68,0.95)' : isSel ? 'rgba(0,229,255,0.9)' : 'rgba(250,204,21,0.9)';
-      ctx.lineWidth = 2;
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgb(5,11,22)';
       ctx.stroke();
+    } else {
+      const kind = iconKind(a);
+      const mapping = AC_ICON_MAPPING[kind];
+      if (!mapping) { ctx.restore(); continue; }
+      const size = (isSel ? sizes.sizeSel : isEm ? sizes.sizeEmg * pulse : sizes.sizeDefault) * scale;
+      if (isSel || isEm || isWatch) {
+        const rad = size * 0.9 * (isEm ? pulse : 1);
+        const g = ctx.createRadialGradient(0, 0, Math.max(1, size * 0.22), 0, 0, rad);
+        if (isEm) {
+          g.addColorStop(0, 'rgba(239,68,68,0.18)');
+          g.addColorStop(0.55, 'rgba(239,68,68,0.45)');
+          g.addColorStop(1, 'rgba(239,68,68,0)');
+        } else if (isSel) {
+          g.addColorStop(0, 'rgba(0,229,255,0.12)');
+          g.addColorStop(0.55, 'rgba(0,229,255,0.4)');
+          g.addColorStop(1, 'rgba(0,229,255,0)');
+        } else {
+          g.addColorStop(0, 'rgba(250,204,21,0.12)');
+          g.addColorStop(0.55, 'rgba(250,204,21,0.38)');
+          g.addColorStop(1, 'rgba(250,204,21,0)');
+        }
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(0, 0, rad, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, 0, rad * 0.72, 0, Math.PI * 2);
+        ctx.strokeStyle = isEm ? 'rgba(239,68,68,0.95)' : isSel ? 'rgba(0,229,255,0.9)' : 'rgba(250,204,21,0.9)';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+      ctx.rotate(((a.trk || 0) - bearing) * Math.PI / 180);
+      drawTintedSprite(ctx, img, mapping, size, fill, 'rgb(5,11,22)');
     }
-    ctx.rotate(((a.trk || 0) - bearing) * Math.PI / 180);
-    drawTintedSprite(ctx, img, mapping, size, fill, 'rgb(5,11,22)');
     ctx.restore();
+    if (showLabels && (!a.gnd || isSel)) {
+      ctx.save();
+      ctx.font = `${isSel ? 12 : 10.5}px JetBrains Mono, ui-monospace, monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      const labelY = p.y - (useDots ? 8 : (isSel ? sizes.sizeSel : sizes.sizeDefault) * scale * 0.55 - 2);
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = 'rgba(5,11,22,0.85)';
+      ctx.fillStyle = isSel ? 'rgb(0,229,255)' : isEm ? 'rgb(254,202,202)' : 'rgb(236,244,255)';
+      ctx.strokeText(a.label, p.x, labelY);
+      ctx.fillText(a.label, p.x, labelY);
+      ctx.restore();
+    }
   }
 }
 
 function drawAircraftSprites(ac, emSet, watchSet, pulse, sizes) {
   ensureIconCanvas();
-  S._lastSpriteFrame = { ac, emSet, watchSet, pulse, sizes };
+  S._lastSpriteFrame = {
+    ac, emSet, watchSet, pulse, sizes,
+    useDots: !!(sizes && sizes.useDots),
+    showLabels: !!(sizes && sizes.showLabels)
+  };
   paintAircraftSprites();
 }
 
@@ -857,7 +966,212 @@ function buildTrails(acByIcao) {
   }
   return Object.entries(paths)
     .filter(([, p]) => p.length > 1)
-    .map(([icao, path]) => ({ icao, label: (acByIcao[icao] || {}).label || icao, path }));
+    .map(([icao, path]) => ({ icao, label: (acByIcao[icao] || {}).label || icao, path: densifyTrack(path) }));
+}
+
+function densifyTrack(path, maxNm = 40) {
+  if (!path || path.length < 2) return path || [];
+  const out = [path[0]];
+  for (let i = 1; i < path.length; i++) {
+    const a = out[out.length - 1], b = path[i];
+    if (a[0] == null || b[0] == null) { out.push(b); continue; }
+    const d = haversineNm(a[1], a[0], b[1], b[0]);
+    if (d > maxNm) {
+      const n = Math.min(24, Math.max(2, Math.ceil(d / 25)));
+      const mid = greatCirclePath(a[0], a[1], b[0], b[1], n);
+      for (let k = 1; k < mid.length; k++) out.push([mid[k][0], mid[k][1], 0]);
+    } else {
+      out.push(b);
+    }
+  }
+  return out;
+}
+
+const GEO_SRC = {
+  airports: 'katina-airports',
+  runways: 'katina-runways',
+  trails: 'katina-trails',
+  routeFlown: 'katina-route-flown',
+  routePred: 'katina-route-pred'
+};
+
+function emptyFC() { return { type: 'FeatureCollection', features: [] }; }
+
+function pathToLineFeature(coords, props) {
+  const line = (coords || []).map(p => [p[0], p[1]]).filter(p => p[0] != null && p[1] != null);
+  if (line.length < 2) return null;
+  return { type: 'Feature', properties: props || {}, geometry: { type: 'LineString', coordinates: line } };
+}
+
+function setGeoData(id, features) {
+  try {
+    const src = map.getSource(id);
+    if (src) src.setData({ type: 'FeatureCollection', features: features || [] });
+  } catch (_) {}
+}
+
+function ensureGlobeSafeLayers() {
+  if (!map || (typeof map.isStyleLoaded === 'function' && !map.isStyleLoaded())) return false;
+  const addSrc = (id) => {
+    if (!map.getSource(id)) map.addSource(id, { type: 'geojson', data: emptyFC() });
+  };
+  try {
+    addSrc(GEO_SRC.airports);
+    addSrc(GEO_SRC.runways);
+    addSrc(GEO_SRC.trails);
+    addSrc(GEO_SRC.routeFlown);
+    addSrc(GEO_SRC.routePred);
+    if (!map.getLayer('katina-airports-circle')) {
+      map.addLayer({
+        id: 'katina-airports-circle',
+        type: 'circle',
+        source: GEO_SRC.airports,
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 1, 1.3, 4, 2.2, 8, 4],
+          'circle-color': ['match', ['get', 'tier'], 1, '#00a0b4', '#506278'],
+          'circle-opacity': 0.82,
+          'circle-stroke-width': 0
+        }
+      });
+    }
+    if (!map.getLayer('katina-runways-line')) {
+      map.addLayer({
+        id: 'katina-runways-line',
+        type: 'line',
+        source: GEO_SRC.runways,
+        paint: { 'line-color': '#e2e8f0', 'line-width': 3.2, 'line-opacity': 0.9 }
+      });
+    }
+    if (!map.getLayer('katina-trails-line')) {
+      map.addLayer({
+        id: 'katina-trails-line',
+        type: 'line',
+        source: GEO_SRC.trails,
+        paint: {
+          'line-color': ['case',
+            ['==', ['get', 'kind'], 'sel'], '#00e5ff',
+            ['==', ['get', 'kind'], 'emg'], '#ef4444',
+            '#94a3b8'],
+          'line-width': ['case', ['==', ['get', 'kind'], 'sel'], 2.6, 1.4],
+          'line-opacity': ['case', ['==', ['get', 'kind'], 'sel'], 0.95, 0.72]
+        }
+      });
+    }
+    if (!map.getLayer('katina-route-flown-case')) {
+      map.addLayer({
+        id: 'katina-route-flown-case', type: 'line', source: GEO_SRC.routeFlown,
+        paint: { 'line-color': '#050c1c', 'line-width': 8, 'line-opacity': 0.9 }
+      });
+      map.addLayer({
+        id: 'katina-route-flown', type: 'line', source: GEO_SRC.routeFlown,
+        paint: { 'line-color': '#e2e8f0', 'line-width': 3.6, 'line-opacity': 1 }
+      });
+    }
+    if (!map.getLayer('katina-route-pred-case')) {
+      map.addLayer({
+        id: 'katina-route-pred-case', type: 'line', source: GEO_SRC.routePred,
+        paint: { 'line-color': '#00465a', 'line-width': 9, 'line-opacity': 0.9 }
+      });
+      map.addLayer({
+        id: 'katina-route-pred', type: 'line', source: GEO_SRC.routePred,
+        paint: { 'line-color': '#00e5ff', 'line-width': 4.2, 'line-opacity': 1 }
+      });
+    }
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function selectedRouteGeometry(selAc) {
+  if (!selAc || selAc.lon == null || selAc.lat == null) return { flown: [], pred: [], destAp: null, destIdent: null };
+  const trails = buildTrails({ [selAc.icao]: selAc }).filter(d => d.label === selAc.label || d.icao === selAc.icao);
+  let flown = (trails[0] && trails[0].path) ? trails[0].path.map(p => [p[0], p[1], 0]) : [];
+  const here = [selAc.lon, selAc.lat, 0];
+  if (flown.length) flown[flown.length - 1] = here;
+  else flown.push(here);
+  const id = window.KatinaStatic ? KatinaStatic.resolveIdentity(selAc) : {};
+  const destIdent = id.destination || selAc.destination;
+  const destAp = lookupAirport(destIdent);
+  let pred = [];
+  if (destAp && destAp.lat != null) {
+    pred = greatCirclePath(selAc.lon, selAc.lat, destAp.lon, destAp.lat, 48).map(([lo, la]) => [lo, la, 0]);
+  } else if (window.KatinaStatic) {
+    const cone = KatinaStatic.computeTrajectoryCone(selAc, 420, 8);
+    pred = (cone.points || []).map(p => [p[0], p[1], 0]);
+  }
+  return { flown, pred, destAp, destIdent };
+}
+
+function syncMapSurfaceLayers({ byIcao, emSet, selAc, showAirports, showTrails }) {
+  if (!ensureGlobeSafeLayers()) return;
+  if (showAirports) {
+    const { apOut, rwyOut } = visibleAirportsAndRunways();
+    const front = (lon, lat) => lon != null && lat != null && (!isGlobeProjection() || isLocationOnGlobeFront(lon, lat));
+    setGeoData(GEO_SRC.airports, apOut.filter(ap => front(ap.lon, ap.lat)).map(ap => ({
+      type: 'Feature',
+      properties: { ident: ap.ident, name: ap.name || '', tier: ap.tier || 2 },
+      geometry: { type: 'Point', coordinates: [ap.lon, ap.lat] }
+    })));
+    setGeoData(GEO_SRC.runways, rwyOut.map(r => pathToLineFeature([r.from, r.to], { name: r.name })).filter(Boolean));
+  } else {
+    setGeoData(GEO_SRC.airports, []);
+    setGeoData(GEO_SRC.runways, []);
+  }
+  if (showTrails) {
+    const feats = buildTrails(byIcao).map(d => {
+      const kind = d.label === S.sel ? 'sel' : emSet.has(d.label) ? 'emg' : 'trk';
+      return pathToLineFeature(d.path, { kind, label: d.label });
+    }).filter(Boolean);
+    setGeoData(GEO_SRC.trails, feats);
+  } else {
+    setGeoData(GEO_SRC.trails, []);
+  }
+  if (selAc) {
+    const g = selectedRouteGeometry(selAc);
+    const flownF = pathToLineFeature(g.flown, { kind: 'flown' });
+    const predF = pathToLineFeature(g.pred, { kind: 'pred' });
+    setGeoData(GEO_SRC.routeFlown, flownF ? [flownF] : []);
+    setGeoData(GEO_SRC.routePred, predF ? [predF] : []);
+  } else {
+    setGeoData(GEO_SRC.routeFlown, []);
+    setGeoData(GEO_SRC.routePred, []);
+  }
+}
+
+function focusReplayRegion({ animate } = {}) {
+  const m = (S.doc && S.doc.meta) || {};
+  const list = typeof currentAircraftList === 'function' ? currentAircraftList() : [];
+  const sel = S.sel ? list.find(a => a.label === S.sel && a.lat != null && a.lon != null) : null;
+  let center, zoom, pitch, bearing;
+  if (sel) {
+    const id = window.KatinaStatic ? KatinaStatic.resolveIdentity(sel) : {};
+    const dest = lookupAirport(id.destination || sel.destination);
+    const brg = dest ? bearingDeg(sel.lat, sel.lon, dest.lat, dest.lon) : (sel.trk || -16);
+    center = [sel.lon, sel.lat];
+    zoom = 7.3;
+    pitch = 56;
+    bearing = brg - 180;
+  } else if (S.global && !S.sel) {
+    center = [-20, 25]; zoom = 1.55; pitch = 18; bearing = 0;
+  } else if (m.lon != null && m.lat != null) {
+    center = [m.lon, m.lat];
+    zoom = m.radius_nm > 100 ? 6.6 : 8.4;
+    pitch = 56;
+    bearing = -16;
+  } else {
+    return;
+  }
+  const opts = { center, zoom, pitch, bearing };
+  /* flyTo races MapLibre globe ("wrap" / "already running"), especially on WebKit. */
+  const canFly = animate && S._didInitialCamera && !isGlobeProjection();
+  try {
+    if (canFly) map.flyTo({ ...opts, duration: 1200 });
+    else map.jumpTo(opts);
+  } catch (_) {
+    try { map.jumpTo(opts); } catch (__) {}
+  }
+  S._didInitialCamera = true;
 }
 
 function sectorGridPaths() {
@@ -911,10 +1225,9 @@ function buildDrivingRoute(selAc, zM, dense) {
   if (flown.length) flown[flown.length - 1] = here;
   else flown.push(here);
 
-  if (flown.length > 1) {
-    layers.push(new PathLayer({ id: 'route-flown-case', data: [{ path: flown }], getPath: d => d.path, getColor: [5, 12, 28, 235], widthMinPixels: 8, widthMaxPixels: 14, billboard: true }));
-    layers.push(new PathLayer({ id: 'route-flown', data: [{ path: flown }], getPath: d => d.path, getColor: [226, 232, 240, 255], widthMinPixels: 3.6, widthMaxPixels: 7, billboard: true }));
-  }
+  /* Flown/predicted polylines are drawn with MapLibre GeoJSON layers so they
+     follow the globe (and the flat map) instead of a mercator overlay. */
+  const globe = isGlobeProjection();
 
   const id = window.KatinaStatic ? KatinaStatic.resolveIdentity(selAc) : {};
   const destIdent = id.destination || selAc.destination;
@@ -931,8 +1244,8 @@ function buildDrivingRoute(selAc, zM, dense) {
     pred = (cone.points || []).map(p => [p[0], p[1], 0]);
   }
   if (pred.length > 1) {
-    /* fading uncertainty band */
-    if (destAp) {
+    /* fading uncertainty band — deck polygons float off the globe, so mercator only */
+    if (destAp && !globe) {
       const band = [];
       const half = Math.max(2.5, (selAc.gs || 400) * 0.02);
       pred.forEach((p, i) => {
@@ -953,24 +1266,25 @@ function buildDrivingRoute(selAc, zM, dense) {
         }));
       }
     }
-    layers.push(new PathLayer({ id: 'route-pred-case', data: [{ path: pred }], getPath: d => d.path, getColor: [0, 70, 90, 230], widthMinPixels: 9, billboard: true }));
-    layers.push(new PathLayer({ id: 'route-pred', data: [{ path: pred }], getPath: d => d.path, getColor: [0, 229, 255, 255], widthMinPixels: 4.2, billboard: true }));
-    /* traveling pulse */
-    const head = pred[Math.min(pred.length - 1, Math.floor((Date.now() / 80) % pred.length))];
-    layers.push(new ScatterplotLayer({
-      id: 'route-pulse',
-      data: [head],
-      getPosition: d => d,
-      getFillColor: [174, 248, 255, 240],
-      radiusUnits: 'pixels',
-      getRadius: 5,
-      radiusMinPixels: 4
-    }));
+    if (!globe) {
+      const head = pred[Math.min(pred.length - 1, Math.floor((Date.now() / 80) % pred.length))];
+      layers.push(new ScatterplotLayer({
+        id: 'route-pulse',
+        data: [head],
+        getPosition: d => d,
+        getFillColor: [174, 248, 255, 240],
+        radiusUnits: 'pixels',
+        getRadius: 5,
+        radiusMinPixels: 4
+      }));
+    }
     /* turn arrows */
     const arrows = [];
+    if (!globe) {
     for (let i = 6; i < pred.length - 2; i += 8) {
       const a = pred[i], b = pred[i + 1];
       arrows.push({ pos: a, angle: -bearingDeg(a[1], a[0], b[1], b[0]) });
+    }
     }
     if (arrows.length) {
       layers.push(new TextLayer({
@@ -1173,8 +1487,8 @@ function render(onlyGlobe = false) {
     }));
   }
 
-  /* 2. Density Heatmap */
-  if ($('lHeat').checked) {
+  /* 2. Density Heatmap — skip on globe; the mercator heatmap hangs in the sky */
+  if ($('lHeat').checked && !isGlobeProjection()) {
     layers.push(new HeatmapLayer({
       id: 'traffic-heat',
       data: ac,
@@ -1221,46 +1535,16 @@ function render(onlyGlobe = false) {
     }));
   }
 
-  /* 5. World Airports & Runways */
-  if ($('lAirports').checked) {
-    const { apOut, rwyOut } = visibleAirportsAndRunways();
-    if (apOut.length) {
-      layers.push(new ScatterplotLayer({
-        id: 'airports-pts',
-        data: apOut,
-        pickable: true,
-        getPosition: d => [d.lon, d.lat],
-        getFillColor: d => d.tier === 1 ? [0, 160, 180, 80] : [80, 98, 120, 60],
-        getRadius: d => d.tier === 1 ? 2200 : 1200,
-        radiusMinPixels: 1.5,
-        radiusMaxPixels: 4
-      }));
-    }
-    if (rwyOut.length) {
-      layers.push(new LineLayer({
-        id: 'runways-lines',
-        data: rwyOut,
-        getSourcePosition: d => d.from,
-        getTargetPosition: d => d.to,
-        getColor: [226, 232, 240, 225],
-        getWidth: 3.5,
-        widthUnits: 'pixels'
-      }));
-    }
-  }
+  /* 5–6. Airports, runways and track trails are MapLibre GeoJSON layers
+     (see syncMapSurfaceLayers) so they stay on the globe surface. */
 
-  /* 6. Track History Trails */
-  if ($('lTrails').checked) {
-    const tr = buildTrails(byIcao);
-    layers.push(new PathLayer({
-      id: 'flight-trails',
-      data: tr,
-      getPath: d => d.path,
-      getColor: d => d.label === S.sel ? [0, 229, 255, 235] : emSet.has(d.label) ? [239, 68, 68, 175] : [148, 163, 184, 85],
-      widthMinPixels: d => d.label === S.sel ? 2.6 : 1.2,
-      billboard: true
-    }));
-  }
+  syncMapSurfaceLayers({
+    byIcao,
+    emSet,
+    selAc,
+    showAirports: !!($('lAirports') && $('lAirports').checked),
+    showTrails: !!($('lTrails') && $('lTrails').checked)
+  });
 
   /* 7. 3D Altitude Stalks */
   if ($('lStalks').checked && !dense) {
@@ -1277,7 +1561,7 @@ function render(onlyGlobe = false) {
 
   /* 8. Predicted Velocity Paths + Selected Flight Trajectory & Uncertainty Cone */
   if ($('lPred').checked && window.KatinaStatic) {
-    if (!dense) {
+    if (!dense && !isGlobeProjection()) {
       const vecs = ac.filter(a => !a.gnd && a.gs > 40 && a.trk != null && a.label !== S.sel).slice(0, 600).map(a => {
         const [la2, lo2] = KatinaStatic.destination(a.lat, a.lon, a.trk, (a.gs * 2) / 60);
         return { from: [a.lon, a.lat, zM(a)], to: [lo2, la2, zM(a)] };
@@ -1292,7 +1576,7 @@ function render(onlyGlobe = false) {
         widthUnits: 'pixels'
       }));
     }
-    if (selAc) {
+    if (selAc && !isGlobeProjection()) {
       const cone = (S.flightDetail && S.flightDetailKey === selAc.label && S.flightDetail.predicted_trajectory)
         ? S.flightDetail.predicted_trajectory
         : KatinaStatic.computeTrajectoryCone(selAc, 300, 6);
@@ -1359,7 +1643,7 @@ function render(onlyGlobe = false) {
 
   /* 11. Pulsing Emergency Rings */
   const emAircraft = ac.filter(a => emSet.has(a.label));
-  if (emAircraft.length) {
+  if (emAircraft.length && !isGlobeProjection()) {
     const pulse = 1 + 0.32 * Math.sin(Date.now() / 240);
     layers.push(new ScatterplotLayer({
       id: 'emg-rings',
@@ -1376,31 +1660,20 @@ function render(onlyGlobe = false) {
     }));
   }
 
-  /* 12. Aircraft: silhouette icons from the shipped atlas. Dots only at extreme global zoom.
-     deck.gl IconLayer (mask:true) is used when the atlas is ready; a 2D sprite overlay is
-     also painted so silhouettes stay visible on MapLibre globe + WebKit + GitHub Pages. */
+  /* 12. Aircraft markers: always the 2D overlay, projected with map.project and
+     occluded on the far side of the globe. Switch to dots when zoomed out so
+     icons do not pile into one billboard. */
   const pulse = 1 + 0.12 * Math.sin(Date.now() / 260);
-  if (dense || (ac.length > 2000 && map.getZoom() < 6.0)) {
-    layers.push(new ScatterplotLayer({
-      id: 'aircraft-global-dots',
-      data: ac,
-      pickable: true,
-      getPosition: a => [a.lon, a.lat, 0],
-      getFillColor: a => acColor(a, emSet.has(a.label), a.label === S.sel, watchSet.has(a.label)),
-      getRadius: a => (a.label === S.sel || emSet.has(a.label)) ? 5500 : 1600,
-      radiusMinPixels: 2.2,
-      radiusMaxPixels: 10,
-      onClick: ({ object }) => { if (object) selectFlight(object.label, false); }
-    }));
-    clearAircraftSprites();
-  } else {
+  const zoomNow = map.getZoom();
+  const markerPolicy = aircraftMarkerPolicy(ac.length, zoomNow);
+  {
     const mobileIcons = typeof isMobileLayout === 'function' && isMobileLayout();
     const sizeDefault = mobileIcons ? 22 : 26;
     const sizeEmg = mobileIcons ? 24 : 28;
     const sizeSel = mobileIcons ? 28 : 32;
-    /* Sprite atlas is drawn on a 2D overlay (same PNG used as a mask atlas) so silhouettes
-       stay visible on MapLibre globe + WebKit. Glow ring is painted around the icon. */
-    const glowAc = ac.filter(a => a.label === S.sel || emSet.has(a.label) || watchSet.has(a.label));
+    const globe = isGlobeProjection();
+    /* Glow rings via deck float off the globe; the sprite overlay paints its own halo. */
+    const glowAc = (!globe && !markerPolicy.useDots) ? ac.filter(a => a.label === S.sel || emSet.has(a.label) || watchSet.has(a.label)) : [];
     if (glowAc.length) {
       layers.push(new ScatterplotLayer({
         id: 'aircraft-glow',
@@ -1419,35 +1692,23 @@ function render(onlyGlobe = false) {
         updateTriggers: { getLineColor: S.sel }
       }));
     }
-    layers.push(new ScatterplotLayer({
-      id: 'aircraft-pick',
-      data: ac,
-      pickable: true,
-      getPosition: a => [a.lon, a.lat, zM(a)],
-      getFillColor: [255, 255, 255, 1],
-      getRadius: 1,
-      radiusUnits: 'pixels',
-      radiusMinPixels: 14,
-      radiusMaxPixels: 36,
-      parameters: { depthTest: false },
-      onClick: ({ object }) => { if (object) selectFlight(object.label, false); }
-    }));
-    drawAircraftSprites(ac, emSet, watchSet, pulse, { sizeDefault, sizeEmg, sizeSel });
-
-
-    if (ac.length <= 450 || map.getZoom() >= 6.5) {
-      layers.push(new TextLayer({
-        id: 'aircraft-labels',
-        data: ac.filter(a => !a.gnd || a.label === S.sel),
+    if (!globe) {
+      layers.push(new ScatterplotLayer({
+        id: 'aircraft-pick',
+        data: ac,
+        pickable: true,
         getPosition: a => [a.lon, a.lat, zM(a)],
-        getText: a => a.label,
-        getSize: a => a.label === S.sel ? 12.5 : 10.5,
-        getColor: a => a.label === S.sel ? [0, 229, 255, 255] : emSet.has(a.label) ? [254, 202, 202, 245] : [236, 244, 255, 230],
-        getPixelOffset: [0, -20],
-        fontFamily: 'JetBrains Mono, ui-monospace, monospace',
-        parameters: { depthTest: false }
+        getFillColor: [255, 255, 255, 1],
+        getRadius: 1,
+        radiusUnits: 'pixels',
+        radiusMinPixels: 14,
+        radiusMaxPixels: 36,
+        parameters: { depthTest: false },
+        onClick: ({ object }) => { if (object) selectFlight(object.label, false); }
       }));
     }
+    const showLabels = zoomNow >= 6.0 && (ac.length <= 450 || zoomNow >= 6.5);
+    drawAircraftSprites(ac, emSet, watchSet, pulse, { sizeDefault, sizeEmg, sizeSel, scale: markerPolicy.scale, useDots: markerPolicy.useDots, showLabels });
   }
 
   overlay.setProps({ layers });
@@ -2291,6 +2552,14 @@ async function loadReplay(name, initialFrame = 0) {
   if (!S.sel && S.doc.meta && S.doc.meta.target) {
     S.sel = S.doc.meta.target;
   }
+  if (S.sel && S.doc.frames && S.doc.frames.length) {
+    const hasCs = (fr, cs) => !!(fr && fr.ac && fr.ac.some(r => (Array.isArray(r) ? r[1] : (r && (r.callsign || r.label))) === cs));
+    if (!hasCs(S.doc.frames[S.i], S.sel)) {
+      const later = S.doc.frames.findIndex((fr, i) => i >= S.i && hasCs(fr, S.sel));
+      const idx = later >= 0 ? later : S.doc.frames.findIndex(fr => hasCs(fr, S.sel));
+      if (idx >= 0) S.i = idx;
+    }
+  }
   $('scrub').max = Math.max(0, S.doc.frames.length - 1);
   $('scrub').value = S.i;
 
@@ -2301,20 +2570,12 @@ async function loadReplay(name, initialFrame = 0) {
     } catch (_) {}
   }
 
-  const m = S.doc.meta || {};
-  if (S.global && !S.sel) map.flyTo({ center: [-20, 25], zoom: 1.55, pitch: 18, bearing: 0, duration: 900 });
-  else if (!S.sel && m.lon != null && m.lat != null) map.flyTo({ center: [m.lon, m.lat], zoom: m.radius_nm > 100 ? 6.6 : 8.4, pitch: 56, bearing: -16, duration: 1400 });
-
-  if (S.sel) {
-    selectFlight(S.sel, false);
-    const ac = currentAircraftList().find(a => a.label === S.sel);
-    if (ac && ac.lat != null) {
-      const id = window.KatinaStatic ? KatinaStatic.resolveIdentity(ac) : {};
-      const dest = lookupAirport(id.destination || ac.destination);
-      const brg = dest ? bearingDeg(ac.lat, ac.lon, dest.lat, dest.lon) : (ac.trk || -16);
-      map.flyTo({ center: [ac.lon, ac.lat], zoom: 7.3, pitch: 58, bearing: brg - 180, duration: 1600 });
-    }
-  } else render();
+  if (S.sel) selectFlight(S.sel, false);
+  else render();
+  /* Jump (not fly) so the first frame is not left on the São Paulo boot camera when
+     the selected flight is missing from the opening frames, and so WebKit globe
+     does not lose flyTo to the known "already running" race. */
+  focusReplayRegion({ animate: false });
 }
 
 async function switchToLiveMode() {
@@ -2858,7 +3119,7 @@ initMobileChrome();
 $('logoReset').onclick = e => {
   e.preventDefault();
   S.follow = false;
-  map.flyTo({ center: [-20, 25], zoom: 1.8, pitch: 25, bearing: 0 });
+  try { map.jumpTo({ center: [-20, 25], zoom: 1.8, pitch: 25, bearing: 0 }); } catch (_) {}
 };
 
 $('authBtn').onclick = () => $('authModal').classList.remove('hidden');
