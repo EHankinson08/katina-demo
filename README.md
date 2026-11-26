@@ -10,6 +10,10 @@ Open the GitHub Pages site, or serve this directory with any static web server a
 
 The recorded traffic is open ADS-B. Airport metadata is bundled with the site. Open ADS-B data can be incomplete or delayed.
 
+## Desktop snapshot
+
+The original desktop-only console is kept at [desktop/](desktop/) and is published at `/desktop/` on GitHub Pages, so that layout remains available alongside the responsive site at the root.
+
 ## License
 
 This demo is licensed under the GNU Affero General Public License v3.0. See [LICENSE](LICENSE).

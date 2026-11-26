@@ -1,0 +1,123 @@
+[
+ {
+  "name": "egll_peak",
+  "note": "London Heathrow midday",
+  "frames": 91,
+  "max_aircraft": 100,
+  "role": "approach",
+  "target": null,
+  "lat": 51.4706,
+  "lon": -0.4619,
+  "radius_nm": 45
+ },
+ {
+  "name": "emg_fdb3xu_gulf",
+  "note": "FDB3XU B38M squawk 7700 northern Gulf, landed",
+  "frames": 242,
+  "max_aircraft": 11,
+  "role": "emergency",
+  "target": "FDB3XU",
+  "lat": 30.29,
+  "lon": 48.07,
+  "radius_nm": 200
+ },
+ {
+  "name": "emg_mdi24_irishsea",
+  "note": "MDI24 BE20 squawk 7700 Irish Sea",
+  "frames": 94,
+  "max_aircraft": 22,
+  "role": "emergency",
+  "target": "MDI24",
+  "lat": 53.51,
+  "lon": -4.95,
+  "radius_nm": 60
+ },
+ {
+  "name": "emg_n41606_houston",
+  "note": "N41606 P28A squawk 7600 near Houston",
+  "frames": 109,
+  "max_aircraft": 59,
+  "role": "emergency",
+  "target": "N41606",
+  "lat": 30.07,
+  "lon": -95.53,
+  "radius_nm": 40
+ },
+ {
+  "name": "emg_rch9202_uk",
+  "note": "RCH9202 C17 squawk 7700 UK, landed",
+  "frames": 325,
+  "max_aircraft": 43,
+  "role": "emergency",
+  "target": "RCH9202",
+  "lat": 53.31,
+  "lon": -1.28,
+  "radius_nm": 80
+ },
+ {
+  "name": "emg_tam3051_saopaulo",
+  "note": "TAM3051 A320 squawk 7700 Sao Paulo",
+  "frames": 109,
+  "max_aircraft": 39,
+  "role": "emergency",
+  "target": "TAM3051",
+  "lat": -23.54,
+  "lon": -46.87,
+  "radius_nm": 60
+ },
+ {
+  "name": "emg_tow2230_biscay",
+  "note": "TOW2230 A332 squawk 7700 over Bay of Biscay",
+  "frames": 253,
+  "max_aircraft": 6,
+  "role": "emergency",
+  "target": "TOW2230",
+  "lat": 44.68,
+  "lon": -6.64,
+  "radius_nm": 150
+ },
+ {
+  "name": "emg_tron11_tucson",
+  "note": "TRON11 GLF5 squawk 7600 Tucson",
+  "frames": 123,
+  "max_aircraft": 19,
+  "role": "emergency",
+  "target": "TRON11",
+  "lat": 32.32,
+  "lon": -110.93,
+  "radius_nm": 40
+ },
+ {
+  "name": "katl_peak",
+  "note": "Atlanta busiest-airport peak window",
+  "frames": 91,
+  "max_aircraft": 108,
+  "role": "approach",
+  "target": null,
+  "lat": 33.6367,
+  "lon": -84.4281,
+  "radius_nm": 45
+ },
+ {
+  "name": "klax_peak",
+  "note": "Los Angeles afternoon",
+  "frames": 91,
+  "max_aircraft": 201,
+  "role": "approach",
+  "target": null,
+  "lat": 33.9425,
+  "lon": -118.4081,
+  "radius_nm": 45
+ },
+ {
+  "name": "global_1715z_multi_emergency",
+  "note": "Global, 3 simultaneous airborne emergency squawks (FDB3XU, N41606, TAM3051)",
+  "frames": 19,
+  "max_aircraft": 12001,
+  "role": "supervisor",
+  "target": null,
+  "lat": 20,
+  "lon": 0,
+  "radius_nm": 0
+ }
+]
