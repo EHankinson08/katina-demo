@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>KATINA — Operational Airspace &amp; Flight Intelligence</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23040814'/%3E%3Cpath d='M32 10 L35 25 L52 33 L52 37 L35 33 L35 46 L42 51 L42 54 L32 51 L22 54 L22 51 L29 46 L29 33 L12 37 L12 33 L29 25 Z' fill='%23ffffff'/%3E%3Cpath d='M8 50 Q32 36 56 50' fill='none' stroke='%2300e5ff' stroke-width='3'/%3E%3C/svg%3E" />
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.6.0/dist/maplibre-gl.css" />
+<link rel="stylesheet" href="style.css" />
+<script src="https://unpkg.com/maplibre-gl@5.6.0/dist/maplibre-gl.js"></script>
+<script src="https://unpkg.com/deck.gl@9.1.14/dist.min.js"></script>
+</head>
+<body data-role="controller">
+
+<div id="map" role="application" aria-label="Katina 3D global airspace display"></div>
+
+<!-- ==================== TOP COMMAND HEADER ==================== -->
+<header class="topbar glass" id="topbar">
+  <div class="brand-wrap">
+    <a href="#" class="katina-logo" id="logoReset" title="Katina Airspace Console">
+      <svg viewBox="0 0 232 54" aria-label="KATINA">
+        <defs>
+          <filter id="cyanGlow" x="-20%" y="-40%" width="140%" height="180%">
+            <feGaussianBlur stdDeviation="2.2" result="blur" />
+            <feMerge>
+              <feMergeNode in="blur" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
+        </defs>
+        <text x="8" y="30" fill="#ffffff" font-family="Inter, system-ui, sans-serif" font-weight="900" font-size="27" letter-spacing="2.5">KA</text>
+        <path d="M81 5 L83.8 15.8 L97.5 22.2 L97.5 25.2 L83.8 21.8 L83.6 30.2 L88.8 33.8 L88.8 36 L81 33.9 L73.2 36 L73.2 33.8 L78.4 30.2 L78.2 21.8 L64.5 25.2 L64.5 22.2 L78.2 15.8 Z" fill="#ffffff" />
+        <text x="103" y="30" fill="#ffffff" font-family="Inter, system-ui, sans-serif" font-weight="900" font-size="27" letter-spacing="2.5">INA</text>
+        <path d="M10 46 Q116 28 222 46" fill="none" stroke="#00e5ff" stroke-width="2.4" stroke-linecap="round" filter="url(#cyanGlow)" />
+        <circle cx="38" cy="42.1" r="2.8" fill="#00e5ff" filter="url(#cyanGlow)" />
+        <circle cx="90" cy="37.6" r="3.1" fill="#aef8ff" filter="url(#cyanGlow)" />
+        <circle cx="144" cy="37.7" r="3.1" fill="#aef8ff" filter="url(#cyanGlow)" />
+        <circle cx="194" cy="42.1" r="2.8" fill="#00e5ff" filter="url(#cyanGlow)" />
+      </svg>
+    </a>
+    <span class="conn-pill" id="connPill" title="Telemetry transport status">
+      <span class="conn-dot"></span>
+      <span id="connText">CONNECTING</span>
+    </span>
+  </div>
+
+  <!-- Mode Switcher: Live / Replay / Scenario Simulator -->
+  <div class="seg-group" role="tablist" aria-label="Operating Mode">
+    <button type="button" class="seg-btn" id="modeLive" data-mode="live">Live ADS-B</button>
+    <button type="button" class="seg-btn active" id="modeReplay" data-mode="replay">Replay</button>
+    <button type="button" class="seg-btn" id="modeScenario" data-mode="scenario">Scenario Sim</button>
+  </div>
+
+  <!-- Replay & Timeline Controls -->
+  <div class="playback-bar" id="playbackBar">
+    <select id="replay" aria-label="Replay dataset"></select>
+    <button type="button" id="play" title="Play / Pause timeline (Space)">&#9654;</button>
+    <input id="scrub" type="range" min="0" max="0" value="0" aria-label="Timeline frame scrubber" />
+    <select id="speed" title="Playback speed"><option value="1">1&times;</option><option value="2" selected>2&times;</option><option value="6">6&times;</option><option value="15">15&times;</option></select>
+    <button type="button" id="liveRefreshBtn" class="btn-cyan hidden" title="Poll live adsb.lol feed now">Refresh Live</button>
+  </div>
+
+  <span id="clock" class="mono small">--:--:--Z</span>
+  <span id="fstat" class="dim small mono"></span>
+
+  <!-- Omnibox Search: Callsign, ICAO Hex, Registration/Tail, Flight Number -->
+  <div class="search-box" id="searchWrap">
+    <div class="search-input-wrap">
+      <input type="text" id="searchInput" placeholder="Search callsign, hex, tail (N…), flight#…" autocomplete="off" aria-label="Search flights" />
+      <span class="search-kbd">/</span>
+    </div>
+    <div class="search-results hidden" id="searchResults" role="listbox"></div>
+  </div>
+
+  <!-- RBAC Role & Auth Cluster -->
+  <div class="auth-cluster">
+    <label class="tiny dim" for="roleSelect">Role</label>
+    <select id="roleSelect" aria-label="Active operator role view">
+      <option value="controller">Controller</option>
+      <option value="supervisor">Supervisor</option>
+      <option value="emergency_manager">Emergency Mgr</option>
+    </select>
+    <button type="button" id="authBtn" title="Operator sign-in / API key">Auth</button>
+    <button type="button" id="shareBtn" class="btn-cyan" title="Copy shareable deep link">Share</button>
+    <button type="button" id="mobileSwitchBtn" class="mobile-drawer-switch hidden" title="Switch console drawer">Panels</button>
+  </div>
+</header>
+
+<!-- ==================== MANDATORY OPERATIONAL STATUS BANNER ==================== -->
+<div class="ops-banner" id="opsBanner" role="note">
+  <span class="ops-banner-tag">ADVISORY ONLY</span>
+  <span id="opsBannerText">Katina is built for live operations. It connects through standard connectors to certified surveillance and flight data (FAA SWIM, ASTERIX radar, airline and airport ops systems) and runs on its own or alongside existing systems. Live operational use requires certification and approval by the relevant aviation authority, which Katina has not yet received. A qualified controller always stays in command. Public demos use open ADS-B data, which can be incomplete or delayed.</span>
+</div>
+
+<!-- ==================== PINNED WATCHLIST BAR ==================== -->
+<div class="watchlist-bar" id="watchlistBar" aria-label="Pinned flights watchlist"></div>
+
+<!-- ==================== LEFT CONSOLE: EMERGENCIES / ADVISORIES / SIM / AUDIT ==================== -->
+<aside class="console-panel glass" id="leftPanel" aria-label="Operations &amp; Safety Console">
+  <div class="panel-tabs" role="tablist">
+    <button type="button" class="tab-btn active" data-ltab="emergencies" id="tabBtnEmg">
+      Emergencies <span class="pill bad" id="emgCount">0</span>
+    </button>
+    <button type="button" class="tab-btn" data-ltab="advisories" id="tabBtnAdv">
+      Advisories <span class="pill cyan" id="advCount">0</span>
+    </button>
+    <button type="button" class="tab-btn" data-ltab="scenario" id="tabBtnSim">
+      Sim
+    </button>
+    <button type="button" class="tab-btn" data-ltab="audit" id="tabBtnAudit">
+      Audit <span class="pill" id="auditCount">0</span>
+    </button>
+  </div>
+
+  <!-- TAB 1: EMERGENCIES, ESCALATION & TIMELINE -->
+  <div class="panel-body" id="ltab-emergencies">
+    <div class="sec-title">
+      <span>Squawk 7500 / 7600 / 7700 &amp; LoS</span>
+      <span class="pill" id="emgSummaryPill">Nominal</span>
+    </div>
+    <div id="emgList"></div>
+
+    <div class="sec-title">
+      <span>Human On-Call Escalation</span>
+      <span class="pill cyan">Mock Pager</span>
+    </div>
+    <div class="card" id="escalationBox">
+      <div class="tiny dim" style="margin-bottom:6px">
+        Pages human duty officers &amp; ARFF liaison only. Katina <b>never</b> auto-contacts 911, 112, or ATC frequencies.
+      </div>
+      <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:6px">
+        <button type="button" class="btn-bad small" id="pageSelectedBtn">Page On-Call for Flight</button>
+        <button type="button" class="small" id="pageSectorBtn">Page Sector Duty</button>
+      </div>
+      <div id="escalationList"></div>
+    </div>
+
+    <div class="sec-title">
+      <span>Incident Timeline</span>
+      <span class="tiny dim mono" id="timelineCount">0 events</span>
+    </div>
+    <div id="timelineList"></div>
+  </div>
+
+  <!-- TAB 2: CUSTOM VERIFIER ADVISORY QUEUE -->
+  <div class="panel-body hidden" id="ltab-advisories">
+    <div class="sec-title">
+      <span>Custom Verifier Queue</span>
+      <span class="pill cyan">SHA-256 Logged</span>
+    </div>
+    <div class="tiny dim" style="margin-bottom:6px">
+      Every advisory claim is checked against deterministic kinematics and sector constraints by the <b>Custom Verifier</b> before reaching this queue.
+    </div>
+    <div id="advList"></div>
+  </div>
+
+  <!-- TAB 3: SCENARIO SIMULATOR -->
+  <div class="panel-body hidden" id="ltab-scenario">
+    <div class="sec-title">
+      <span>Scenario Simulator Controls</span>
+      <div style="display:flex;gap:4px">
+        <button type="button" class="btn-cyan tiny" id="simStepBtn">+15s Step</button>
+        <button type="button" class="tiny" id="simAutoBtn">Auto</button>
+        <button type="button" class="tiny" id="simResetBtn">Reset</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:700;margin-bottom:4px;color:var(--cyan)">Simultaneous Multi-Emergency Wave</div>
+      <div class="tiny dim" style="margin-bottom:6px">
+        Injects concurrent <b>7700</b> (low fuel + rapid descent), <b>7600</b> (NORDO), and <b>7500</b> (unlawful interference) aircraft + supercell + TFR.
+      </div>
+      <button type="button" class="btn-bad small" id="injectMultiEmgBtn" style="width:100%">Inject 3 Simultaneous Emergencies</button>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:700;margin-bottom:4px">Inject Custom Emergency Aircraft</div>
+      <div class="form-grid">
+        <label>Callsign <input type="text" id="simCs" value="UAL991" /></label>
+        <label>Squawk
+          <select id="simSq">
+            <option value="7700">7700 — General Emergency</option>
+            <option value="7600">7600 — Lost Comms (NORDO)</option>
+            <option value="7500">7500 — Unlawful Interference</option>
+          </select>
+        </label>
+        <label>Aircraft Type
+          <select id="simType">
+            <option value="B77W">B77W (Heavy)</option>
+            <option value="B738">B738 (Medium)</option>
+            <option value="A320">A320 (Medium)</option>
+            <option value="B789">B789 (Heavy)</option>
+            <option value="E175">E175 (Regional)</option>
+          </select>
+        </label>
+        <label>Fuel Condition
+          <select id="simFuelMode">
+            <option value="low">Critical Low Fuel (~1650 kg)</option>
+            <option value="normal">Standard Fuel (~5800 kg)</option>
+          </select>
+        </label>
+        <label>Ops Source
+          <select id="simOpsSource">
+            <option value="airline">Airline feed (ACARS)</option>
+            <option value="estimate">Backend Estimate (&plusmn;)</option>
+          </select>
+        </label>
+        <label>Dangerous Goods
+          <select id="simDg">
+            <option value="false">None</option>
+            <option value="true">DG On Board</option>
+          </select>
+        </label>
+      </div>
+      <button type="button" class="btn-warn small" id="injectSingleEmgBtn" style="width:100%">Inject Emergency at Globe Center</button>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:700;margin-bottom:4px">Inject Weather Hazard Cell (SIGMET)</div>
+      <div class="form-grid">
+        <label>Label <input type="text" id="simWxLabel" value="CONVECTIVE SIGMET 44E" /></label>
+        <label>Radius (NM) <input type="number" id="simWxRad" value="28" min="5" max="120" /></label>
+        <label>Severity
+          <select id="simWxSev">
+            <option value="SEVERE">SEVERE TS / HAIL</option>
+            <option value="EXTREME">EXTREME TURB</option>
+            <option value="MODERATE">MODERATE ICING</option>
+          </select>
+        </label>
+        <label>Top FL <input type="number" id="simWxTop" value="430" /></label>
+      </div>
+      <button type="button" class="btn-cyan small" id="injectWxBtn" style="width:100%">Place Weather Cell at Map Center</button>
+    </div>
+
+    <div class="card">
+      <div style="font-weight:700;margin-bottom:4px">Inject TFR / Restricted Airspace</div>
+      <div class="form-grid">
+        <label>NOTAM Label <input type="text" id="simTfrName" value="FDC 6/4190 VIP TFR" /></label>
+        <label>Radius (NM) <input type="number" id="simTfrRad" value="18" min="3" max="100" /></label>
+        <label>Floor FL <input type="number" id="simTfrLower" value="0" /></label>
+        <label>Ceiling FL <input type="number" id="simTfrUpper" value="180" /></label>
+      </div>
+      <button type="button" class="btn-cyan small" id="injectTfrBtn" style="width:100%">Activate TFR at Map Center</button>
+    </div>
+  </div>
+
+  <!-- TAB 4: HASH-CHAINED AUDIT LOG -->
+  <div class="panel-body hidden" id="ltab-audit">
+    <div class="sec-title">
+      <span>Immutable Audit Ledger</span>
+      <span class="pill ok" id="auditVerifyBadge">SHA-256 VERIFIED</span>
+    </div>
+    <div class="tiny dim" style="margin-bottom:6px">
+      Operator accept/reject decisions, Copilot Custom Verifier checks, and escalations are cryptographically chained (<span class="mono">prev_hash &rarr; entry_hash</span>).
+    </div>
+    <div id="auditList"></div>
+  </div>
+</aside>
+
+<!-- ==================== RIGHT CONSOLE: FLIGHT DOSSIER (WITH OPS DATA) & COPILOT ==================== -->
+<aside class="console-panel glass" id="rightPanel" aria-label="Flight Dossier &amp; Verifier Copilot">
+  <div class="panel-tabs" role="tablist">
+    <button type="button" class="tab-btn active" data-rtab="flight" id="tabBtnFlight">
+      Flight Detail &amp; Ops
+    </button>
+    <button type="button" class="tab-btn" data-rtab="chat" id="tabBtnChat">
+      Copilot <span class="pill cyan">Custom Verifier</span>
+    </button>
+  </div>
+
+  <!-- RIGHT TAB 1: FLIGHT DETAIL PANEL + OPS DATA + ENDURANCE DIVERSIONS -->
+  <div class="panel-body" id="rtab-flight">
+    <div id="flightEmptyState">
+      <div class="card">
+        <div style="font-weight:700;color:var(--white);margin-bottom:4px">Select or Search Any Aircraft</div>
+        <div class="small dim">
+          Click an aircraft on the 3D globe or press <span class="mono">/</span> to search by callsign, ICAO24 hex, registration/tail, or flight number.
+        </div>
+      </div>
+      <div class="sec-title"><span>Priority &amp; Notable Flights</span></div>
+      <div id="notableFlightsList"></div>
+    </div>
+
+    <div id="flightDetailContent" class="hidden"></div>
+  </div>
+
+  <!-- RIGHT TAB 2: COPILOT CHAT WITH CUSTOM VERIFIER VERDICTS -->
+  <div class="panel-body hidden" id="rtab-chat" style="display:flex;flex-direction:column">
+    <div class="chat-wrap">
+      <div class="tiny dim">
+        Responses are generated by the backend copilot endpoint and gated claim-by-claim by the <b>Custom Verifier</b>.
+      </div>
+      <div class="chat-chips" id="chatChips">
+        <button type="button" class="chip" data-q="Summarize active sector traffic, emergencies, and conflicts.">Sector summary</button>
+        <button type="button" class="chip" data-q="List emergency squawks and recommend diversion airports with fuel endurance.">Emergency &amp; fuel brief</button>
+        <button type="button" class="chip" data-q="Report selected flight Ops data, burn rate, and endurance to reserve.">Selected flight Ops</button>
+        <button type="button" class="chip test-blk" data-inject="clearance">Demo: Hallucinated clearance (BLOCK)</button>
+        <button type="button" class="chip test-blk" data-inject="ghost_callsign">Demo: Ghost callsign (BLOCK)</button>
+      </div>
+      <div class="chat-feed" id="chatFeed" aria-live="polite"></div>
+      <form class="chat-form" id="chatForm">
+        <input type="text" id="chatInput" placeholder="Ask Copilot about flights, endurance, diversions, conflicts…" autocomplete="off" />
+        <button type="submit" class="btn-cyan">Verify &amp; Send</button>
+      </form>
+    </div>
+  </div>
+</aside>
+
+<!-- ==================== BOTTOM LAYER & FILTER DOCK ==================== -->
+<footer class="bottom-dock glass" id="bottomDock">
+  <div class="layer-toggles" aria-label="Map layers">
+    <label><input type="checkbox" id="lAirports" checked /> Airports/Rwys</label>
+    <label><input type="checkbox" id="lPred" checked /> Predicted</label>
+    <label><input type="checkbox" id="lTrails" checked /> Trails</label>
+    <label><input type="checkbox" id="lConf" checked /> Conflicts</label>
+    <label><input type="checkbox" id="lWx" checked /> Weather</label>
+    <label><input type="checkbox" id="lTfr" checked /> TFRs</label>
+    <label><input type="checkbox" id="lStalks" checked /> 3D Stalks</label>
+    <label><input type="checkbox" id="lHeat" /> Heatmap</label>
+    <label><input type="checkbox" id="lSectors" /> Grid</label>
+    <label><input type="checkbox" id="globe" checked /> 3D Globe</label>
+  </div>
+
+  <div class="filter-group" aria-label="Traffic filters">
+    <span class="tiny dim">Filters:</span>
+    <select id="fAlt" aria-label="Altitude band filter">
+      <option value="all">All Altitudes</option>
+      <option value="low">&lt; FL100</option>
+      <option value="mid">FL100 – FL250</option>
+      <option value="high">&gt; FL250</option>
+    </select>
+    <select id="fCat" aria-label="Aircraft category filter">
+      <option value="all">All Categories</option>
+      <option value="heavy">Heavy / Widebody</option>
+      <option value="medium">Medium / Narrowbody</option>
+      <option value="regional">Regional / Turboprop</option>
+      <option value="light">Light / GA</option>
+    </select>
+    <input type="text" id="fAirline" placeholder="Airline / prefix (UAL, BAW…)" style="width:136px" aria-label="Airline filter" />
+    <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer">
+      <input type="checkbox" id="fEmgOnly" style="accent-color:var(--bad)" />
+      <span class="tiny">Emergency Only</span>
+    </label>
+    <button type="button" class="tiny" id="fResetBtn">Clear</button>
+  </div>
+
+  <div class="legend-swatches">
+    <span><i class="sw" style="background:#ef4444"></i>7500/7600/7700</span>
+    <span><i class="sw" style="background:#f59e0b"></i>Conflict/TFR</span>
+    <span><i class="sw" style="background:#00e5ff"></i>Selected/Trajectory</span>
+    <span><i class="sw" style="background:#38bdf8"></i>Cruise</span>
+  </div>
+</footer>
+
+<!-- ==================== AUTH & RBAC MODAL ==================== -->
+<div class="modal-backdrop hidden" id="authModal" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+  <div class="modal-card glass">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <div id="authModalTitle" style="font-weight:800;font-size:15px;color:var(--white)">Operator Authentication &amp; RBAC</div>
+      <button type="button" id="authCloseBtn" class="small">&times;</button>
+    </div>
+
+    <div class="tiny dim" style="margin-bottom:8px">
+      Sign in with a local operator account or supply an <span class="mono">X-API-Key</span>. Role views customize console priorities and authorization permissions.
+    </div>
+
+    <div class="sec-title"><span>Quick Demo Profiles</span></div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+      <button type="button" class="btn-cyan small" data-demo-user="controller" data-demo-pass="controller-demo">Controller</button>
+      <button type="button" class="btn-cyan small" data-demo-user="supervisor" data-demo-pass="supervisor-demo">Supervisor</button>
+      <button type="button" class="btn-warn small" data-demo-user="emergency" data-demo-pass="emergency-demo">Emergency Mgr</button>
+    </div>
+
+    <form id="loginForm" style="display:flex;flex-direction:column;gap:7px">
+      <div class="sec-title"><span>Local Account Sign-In / Register</span></div>
+      <input type="text" id="authUsername" placeholder="Username (e.g. controller)" autocomplete="username" />
+      <input type="password" id="authPassword" placeholder="Password" autocomplete="current-password" />
+      <select id="authRegRole">
+        <option value="controller">Role for new registration: Controller</option>
+        <option value="supervisor">Role for new registration: Supervisor</option>
+        <option value="emergency_manager">Role for new registration: Emergency Manager</option>
+      </select>
+      <div style="display:flex;gap:6px">
+        <button type="submit" class="btn-cyan" style="flex:1">Sign In</button>
+        <button type="button" id="registerBtn" style="flex:1">Create Account</button>
+      </div>
+    </form>
+
+    <div class="sec-title" style="margin-top:12px"><span>API Key Authentication</span></div>
+    <div style="display:flex;gap:6px">
+      <input type="password" id="apiKeyInput" placeholder="X-API-Key token…" style="flex:1" />
+      <button type="button" id="saveApiKeyBtn" class="btn-ok">Apply Key</button>
+    </div>
+    <div id="authStatusMsg" class="small mono" style="margin-top:8px;color:var(--cyan)"></div>
+  </div>
+</div>
+
+<div class="toast hidden" id="toast" role="status"></div>
+
+<script src="static_engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
