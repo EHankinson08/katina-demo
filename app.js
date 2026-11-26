@@ -1,7 +1,7 @@
 /* Katina Operational Airspace & Flight Intelligence Web Application.
    Supports full backend mode (REST + WebSocket + SSE via `katina serve` / Docker)
    and zero-backend static mode (GitHub Pages / recorded replays) via KatinaStatic.
-   Advisory only: a qualified human controller always stays in command. */
+   Built for live operations: a qualified human controller always stays in command. Certification is pending. */
 
 const {
   MapboxOverlay,
@@ -31,7 +31,14 @@ const FALLBACK_STYLE = {
   sources: {},
   layers: [{ id: 'bg', type: 'background', paint: { 'background-color': '#050c1d' } }]
 };
-const BASEMAP = URLP.get('style') || 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';
+const BASEMAP_CANDIDATES = [
+  URLP.get('style'),
+  'https://tiles.openfreemap.org/styles/dark',
+  'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json'
+].filter(Boolean);
+const BASEMAP = BASEMAP_CANDIDATES[0];
+let _basemapIndex = 0;
+
 
 /* Global state exposed on window.S for scripts/web_check.py & scripts/capture_media.py */
 const S = {
@@ -70,42 +77,235 @@ const S = {
   simElapsed: 0,
   simAutoTimer: null,
   liveTimer: null,
-  zoom: 2.2
+  zoom: 2.2,
+  interp: 0
 };
 window.S = S;
 
-/* Generate crisp white top-down swept-wing aircraft icon data URL for deck.gl IconLayer */
-function makeAircraftIconAtlas() {
-  const c = document.createElement('canvas');
-  c.width = 64;
-  c.height = 64;
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#ffffff';
+function lerp(a, b, t) { return a + (b - a) * t; }
+function lerpAngle(a, b, t) {
+  if (a == null || b == null) return a ?? b;
+  const d = ((b - a + 540) % 360) - 180;
+  return (a + d * t + 360) % 360;
+}
+
+
+/* Type-accurate top-down aircraft / helicopter icons with a dark outline for globe contrast. */
+const AC_ICON_KINDS = ['narrow', 'wide', 'regional', 'light', 'heli', 'military', 'glider', 'drone', 'ground'];
+const AC_ICON_CELL = 128;
+
+function strokeFill(ctx, build) {
+  ctx.save();
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
   ctx.beginPath();
-  ctx.moveTo(32, 4);
-  ctx.lineTo(36, 20);
-  ctx.lineTo(58, 33);
-  ctx.lineTo(58, 38);
-  ctx.lineTo(36, 32);
-  ctx.lineTo(35.5, 48);
-  ctx.lineTo(45, 55);
-  ctx.lineTo(45, 59);
-  ctx.lineTo(32, 55.5);
-  ctx.lineTo(19, 59);
-  ctx.lineTo(19, 55);
-  ctx.lineTo(28.5, 48);
-  ctx.lineTo(28, 32);
-  ctx.lineTo(6, 38);
-  ctx.lineTo(6, 33);
-  ctx.lineTo(28, 20);
+  build(ctx);
   ctx.closePath();
+  ctx.strokeStyle = '#050b16';
+  ctx.lineWidth = 9;
+  ctx.stroke();
+  ctx.fillStyle = '#ffffff';
   ctx.fill();
+  ctx.restore();
+}
+
+function makeAircraftIconAtlas() {
+  const n = AC_ICON_KINDS.length;
+  const cols = 3;
+  const rows = Math.ceil(n / cols);
+  const c = document.createElement('canvas');
+  c.width = cols * AC_ICON_CELL;
+  c.height = rows * AC_ICON_CELL;
+  const ctx = c.getContext('2d');
+
+  const at = (i, draw) => {
+    const x = (i % cols) * AC_ICON_CELL;
+    const y = Math.floor(i / cols) * AC_ICON_CELL;
+    ctx.save();
+    ctx.translate(x + AC_ICON_CELL / 2, y + AC_ICON_CELL / 2);
+    draw(ctx);
+    ctx.restore();
+  };
+
+  /* nose-up, used with getAngle = -track */
+  at(0, ctx => { /* narrowbody: two underwing engines */
+    strokeFill(ctx, g => {
+      g.moveTo(0, -54); g.lineTo(6, -20); g.lineTo(48, 2); g.lineTo(48, 10); g.lineTo(7, 2);
+      g.lineTo(8, 30); g.lineTo(22, 44); g.lineTo(22, 50); g.lineTo(0, 44); g.lineTo(-22, 50);
+      g.lineTo(-22, 44); g.lineTo(-8, 30); g.lineTo(-7, 2); g.lineTo(-48, 10); g.lineTo(-48, 2);
+      g.lineTo(-6, -20);
+    });
+    ctx.fillStyle = '#050b16';
+    ctx.beginPath(); ctx.ellipse(22, 6, 5, 8, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(-22, 6, 5, 8, 0, 0, Math.PI * 2); ctx.fill();
+  });
+  at(1, ctx => { /* widebody / heavy */
+    strokeFill(ctx, g => {
+      g.moveTo(0, -56); g.lineTo(8, -18); g.lineTo(58, 4); g.lineTo(58, 13); g.lineTo(9, 5);
+      g.lineTo(10, 28); g.lineTo(28, 46); g.lineTo(28, 53); g.lineTo(0, 46); g.lineTo(-28, 53);
+      g.lineTo(-28, 46); g.lineTo(-10, 28); g.lineTo(-9, 5); g.lineTo(-58, 13); g.lineTo(-58, 4);
+      g.lineTo(-8, -18);
+    });
+    ctx.fillStyle = '#050b16';
+    [[20, 6], [-20, 6], [38, 7], [-38, 7]].forEach(([x, y]) => {
+      ctx.beginPath(); ctx.ellipse(x, y, 5.5, 9, 0, 0, Math.PI * 2); ctx.fill();
+    });
+  });
+  at(2, ctx => { /* regional / business jet: T-tail, aft engines */
+    strokeFill(ctx, g => {
+      g.moveTo(0, -52); g.lineTo(5, -18); g.lineTo(40, 4); g.lineTo(40, 11); g.lineTo(6, 2);
+      g.lineTo(7, 22); g.lineTo(18, 36); g.lineTo(18, 50); g.lineTo(0, 40); g.lineTo(-18, 50);
+      g.lineTo(-18, 36); g.lineTo(-7, 22); g.lineTo(-6, 2); g.lineTo(-40, 11); g.lineTo(-40, 4);
+      g.lineTo(-5, -18);
+    });
+    ctx.fillStyle = '#050b16';
+    ctx.beginPath(); ctx.ellipse(8, 24, 4, 7, 0.2, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(-8, 24, 4, 7, -0.2, 0, Math.PI * 2); ctx.fill();
+  });
+  at(3, ctx => { /* light GA / high-wing with prop */
+    strokeFill(ctx, g => {
+      g.moveTo(0, -48); g.lineTo(5, -16); g.lineTo(50, -2); g.lineTo(50, 6); g.lineTo(6, 4);
+      g.lineTo(6, 22); g.lineTo(16, 36); g.lineTo(16, 44); g.lineTo(0, 36); g.lineTo(-16, 44);
+      g.lineTo(-16, 36); g.lineTo(-6, 22); g.lineTo(-6, 4); g.lineTo(-50, 6); g.lineTo(-50, -2);
+      g.lineTo(-5, -16);
+    });
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(0, -50, 10, 0, Math.PI * 2); ctx.stroke();
+  });
+  at(4, ctx => { /* helicopter */
+    ctx.strokeStyle = '#050b16'; ctx.lineWidth = 9; ctx.lineJoin = 'round';
+    ctx.beginPath(); ctx.ellipse(0, -4, 16, 22, 0, 0, Math.PI * 2); ctx.stroke(); ctx.fillStyle = '#fff'; ctx.fill();
+    ctx.strokeStyle = '#050b16'; ctx.lineWidth = 8;
+    ctx.beginPath(); ctx.moveTo(0, 16); ctx.lineTo(0, 50); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, 50); ctx.lineTo(10, 44); ctx.lineTo(0, 40); ctx.closePath(); ctx.fillStyle = '#fff'; ctx.stroke(); ctx.fill();
+    ctx.strokeStyle = '#050b16'; ctx.lineWidth = 7;
+    ctx.beginPath(); ctx.arc(0, -8, 48, 0, Math.PI * 2); ctx.stroke();
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(-46, -8); ctx.lineTo(46, -8); ctx.moveTo(0, -54); ctx.lineTo(0, 38); ctx.stroke();
+    ctx.strokeStyle = '#050b16'; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(-16, 18); ctx.lineTo(-22, 30); ctx.moveTo(16, 18); ctx.lineTo(22, 30); ctx.stroke();
+  });
+  at(5, ctx => { /* military transport / tactical */
+    strokeFill(ctx, g => {
+      g.moveTo(0, -56); g.lineTo(7, -22); g.lineTo(54, 8); g.lineTo(46, 16); g.lineTo(8, 6);
+      g.lineTo(10, 26); g.lineTo(24, 40); g.lineTo(8, 52); g.lineTo(0, 44); g.lineTo(-8, 52);
+      g.lineTo(-24, 40); g.lineTo(-10, 26); g.lineTo(-8, 6); g.lineTo(-46, 16); g.lineTo(-54, 8);
+      g.lineTo(-7, -22);
+    });
+    ctx.fillStyle = '#050b16';
+    [[18, 8], [-18, 8], [32, 10], [-32, 10]].forEach(([x, y]) => {
+      ctx.beginPath(); ctx.rect(x - 3, y - 8, 6, 14); ctx.fill();
+    });
+  });
+  at(6, ctx => { /* glider: long thin wings */
+    strokeFill(ctx, g => {
+      g.moveTo(0, -50); g.lineTo(4, -16); g.lineTo(60, 0); g.lineTo(60, 5); g.lineTo(4, 4);
+      g.lineTo(4, 28); g.lineTo(14, 40); g.lineTo(0, 34); g.lineTo(-14, 40); g.lineTo(-4, 28);
+      g.lineTo(-4, 4); g.lineTo(-60, 5); g.lineTo(-60, 0); g.lineTo(-4, -16);
+    });
+  });
+  at(7, ctx => { /* quadrotor drone */
+    const arm = (ang) => {
+      const x = Math.cos(ang) * 36, y = Math.sin(ang) * 36;
+      ctx.strokeStyle = '#050b16'; ctx.lineWidth = 8;
+      ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(x, y); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y, 12, 0, Math.PI * 2);
+      ctx.strokeStyle = '#050b16'; ctx.lineWidth = 6; ctx.stroke();
+      ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+    };
+    arm(Math.PI / 4); arm((3 * Math.PI) / 4); arm((-3 * Math.PI) / 4); arm(-Math.PI / 4);
+    strokeFill(ctx, g => { g.roundRect ? g.roundRect(-14, -14, 28, 28, 6) : g.rect(-14, -14, 28, 28); });
+  });
+  at(8, ctx => { /* ground vehicle */
+    strokeFill(ctx, g => { g.roundRect ? g.roundRect(-28, -18, 56, 36, 8) : g.rect(-28, -18, 56, 36); });
+    ctx.fillStyle = '#050b16';
+    ctx.beginPath(); ctx.arc(-16, 20, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(16, 20, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(-16, -20, 7, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(16, -20, 7, 0, Math.PI * 2); ctx.fill();
+  });
+
   return c.toDataURL('image/png');
 }
-const AC_ICON_URL = makeAircraftIconAtlas();
-const AC_ICON_MAPPING = {
-  plane: { x: 0, y: 0, width: 64, height: 64, anchorX: 32, anchorY: 32, mask: true }
-};
+
+/* Mapping for the shipped PNG atlas (web/media/aircraft-icons.png) and the canvas fallback. */
+const AC_ICON_MAPPING = Object.fromEntries(AC_ICON_KINDS.map((name, i) => {
+  const x = (i % 3) * AC_ICON_CELL;
+  const y = Math.floor(i / 3) * AC_ICON_CELL;
+  return [name, { x, y, width: AC_ICON_CELL, height: AC_ICON_CELL, anchorX: AC_ICON_CELL / 2, anchorY: AC_ICON_CELL / 2, mask: true }];
+}));
+
+function mediaAsset(rel) {
+  return new URL(rel, document.baseURI).href;
+}
+
+function loadAircraftIconAtlas() {
+  const url = mediaAsset('media/aircraft-icons.png');
+  S.iconAtlasUrl = url;
+  S.iconAtlasReady = false;
+  const apply = (img, src) => {
+    S.iconAtlasImage = img;
+    S.iconAtlasUrl = src;
+    S.iconAtlasReady = true;
+    if (typeof render === 'function') render();
+  };
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => apply(img, url);
+  img.onerror = () => {
+    try {
+      const fallback = makeAircraftIconAtlas();
+      const img2 = new Image();
+      img2.onload = () => apply(img2, fallback);
+      img2.src = fallback;
+    } catch (err) {
+      console.warn('Aircraft icon atlas failed to load', err);
+    }
+  };
+  img.src = url;
+}
+loadAircraftIconAtlas();
+
+function iconKind(a) {
+  const tc = String(a.type_code || '').toUpperCase();
+  const cat = String(a.emitter || a.category || a.nac || a.adsb_cat || '').toUpperCase();
+  const lab = String(a.label || '');
+  if (cat === 'A7' || /^(H47|H64|EC35|EC45|AS50|B06|R44|S92|A139|A169|B407|B429|H60|UH60)/.test(tc) || /HELI|ROTOR/.test(tc)) return 'heli';
+  if (cat === 'B6' || /UAV|DRON|QUAD|MQ9|MQ1/.test(tc)) return 'drone';
+  if ((cat === 'B1' || /GLID|ASK21|DG40|SZD/.test(tc)) && !/^GLF[0-9]/.test(tc)) return 'glider';
+  if (cat === 'C1' || (a.gnd && (a.gs || 0) < 80 && (a.alt == null || a.alt < 50))) return 'ground';
+  if (['C17', 'C130', 'C5M', 'K35R', 'B52', 'F16', 'F18', 'F22', 'F35', 'A10', 'E3TF', 'KC10', 'KC46'].includes(tc) || /^(RCH|EVAC|REACH|DUKE|NATO)/.test(lab)) return 'military';
+  if (['B77W', 'B772', 'B773', 'B789', 'B78X', 'A332', 'A333', 'A339', 'A359', 'A35K', 'B744', 'B748', 'A388', 'B763', 'B764', 'A343', 'A346'].includes(tc)) return 'wide';
+  if (['E170', 'E175', 'E190', 'E195', 'CRJ2', 'CRJ7', 'CRJ9', 'AT76', 'AT72', 'DH8D', 'BE20', 'E145', 'SF34', 'GLF4', 'GLF5', 'GLF6', 'CL60', 'C750', 'F2TH', 'E55P'].includes(tc)) return 'regional';
+  if (['C172', 'C152', 'C182', 'C208', 'P28A', 'PA28', 'SR22', 'DA40', 'DA42', 'BE36', 'M20P'].includes(tc)) return 'light';
+  const filterCat = classifyCat(a);
+  if (filterCat === 'heavy') return 'wide';
+  if (filterCat === 'regional') return 'regional';
+  if (filterCat === 'light') return 'light';
+  return 'narrow';
+}
+
+/* WebGL2 when available, otherwise WebGL1. Globe needs a working projection fallback. */
+function detectWebGL() {
+  const out = { webgl1: false, webgl2: false };
+  try {
+    const c = document.createElement('canvas');
+    const opts = { alpha: true, antialias: true, failIfMajorPerformanceCaveat: false };
+    out.webgl2 = !!c.getContext('webgl2', opts);
+    out.webgl1 = out.webgl2 || !!(c.getContext('webgl', opts) || c.getContext('experimental-webgl', opts));
+  } catch (_) {}
+  return out;
+}
+const GL = detectWebGL();
+S.webgl = { ...GL, projection: null, contextLost: false };
+
+if (!GL.webgl1) {
+  const missing = document.createElement('div');
+  missing.id = 'webglMissing';
+  missing.style.cssText = 'position:absolute;inset:0;z-index:2;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center;color:#fca5a5;background:#050c1d;';
+  missing.textContent = 'WebGL is unavailable in this browser, so the map cannot render.';
+  document.getElementById('map').appendChild(missing);
+}
 
 /* Initialize MapLibre 3D Globe + deck.gl Overlay */
 const map = new maplibregl.Map({
@@ -116,24 +316,112 @@ const map = new maplibregl.Map({
   pitch: 42,
   bearing: 0,
   attributionControl: false,
-  maxPitch: 75
+  maxPitch: 75,
+  failIfMajorPerformanceCaveat: false,
+  canvasContextAttributes: {
+    antialias: true,
+    alpha: true,
+    preserveDrawingBuffer: true,
+    failIfMajorPerformanceCaveat: false,
+    powerPreference: 'high-performance'
+  }
 });
 
 let styleFallbackUsed = false;
+function fallBackToMercator(reason) {
+  try { map.setProjection({ type: 'mercator' }); } catch (_) {}
+  S.webgl.projection = 'mercator';
+  if ($('globe')) $('globe').checked = false;
+  if (reason) S.webgl.fallbackReason = reason;
+}
+
+function enhanceBasemap() {
+  const isWebKit = /WebKit/.test(navigator.userAgent) && !/Chrome|Chromium|Edg\//.test(navigator.userAgent);
+  try {
+    if (!isWebKit && typeof map.setSky === 'function') {
+      map.setSky({
+        'sky-color': '#020617',
+        'horizon-color': '#164e7a',
+        'fog-color': '#071022',
+        'sky-horizon-blend': 0.55,
+        'horizon-fog-blend': 0.7,
+        'fog-ground-blend': 0.4,
+        'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 0.85, 5, 0.55, 8, 0.08]
+      });
+    }
+  } catch (_) {}
+  try {
+    const tSec = (S.doc && S.doc.frames && S.doc.frames[S.i] && S.doc.frames[S.i].t) || (Date.now() / 1000);
+    const day = ((tSec / 86400) % 1);
+    const az = (day * 360 + 180) % 360;
+    if (typeof map.setLight === 'function') {
+      map.setLight({ anchor: 'map', position: [1.2, az, 35], color: '#ffe6c7', intensity: 0.42 });
+    }
+  } catch (_) {}
+  /* Terrain DEM is skipped: globe + raster-dem currently races MapLibre flyTo ("wrap" / "already running"). */
+}
+
 map.on('error', e => {
-  if (!styleFallbackUsed && e && e.error && String(e.error.message || '').includes('Failed to fetch')) {
-    styleFallbackUsed = true;
+  const msg = String((e && e.error && (e.error.message || e.error)) || '');
+  if (/Failed to fetch|network|style|Unable to download/i.test(msg) && _basemapIndex < BASEMAP_CANDIDATES.length - 1) {
+    _basemapIndex += 1;
+    try { map.setStyle(BASEMAP_CANDIDATES[_basemapIndex]); } catch (_) {}
+  } else if (/Failed to fetch|network|style/i.test(msg)) {
     try { map.setStyle(FALLBACK_STYLE); } catch (_) {}
+  }
+  if (/webgl|projection|globe|context lost/i.test(msg)) {
+    fallBackToMercator(msg);
   }
 });
 
 function applyProjection() {
+  const wantGlobe = !!($('globe') && $('globe').checked);
   try {
-    map.setProjection({ type: $('globe').checked ? 'globe' : 'mercator' });
-  } catch (_) {}
+    if (wantGlobe && GL.webgl2) {
+      map.setProjection({ type: 'globe' });
+      S.webgl.projection = 'globe';
+    } else {
+      fallBackToMercator(wantGlobe && !GL.webgl2 ? 'webgl1' : null);
+    }
+  } catch (err) {
+    fallBackToMercator(String(err && err.message || err));
+  }
 }
-map.on('style.load', applyProjection);
+
+function ensureMapSize() {
+  try { map.resize(); } catch (_) {}
+  const canvases = document.querySelectorAll('#map canvas');
+  S.webgl.canvas = [...canvases].map(c => ({ w: c.width, h: c.height, cw: c.clientWidth, ch: c.clientHeight }));
+  const ok = [...canvases].some(c => c.width > 0 && c.height > 0 && c.clientWidth > 0 && c.clientHeight > 0);
+  if (!ok) {
+    try { map.resize(); } catch (_) {}
+  }
+  return ok;
+}
+
+map.on('style.load', () => { applyProjection(); enhanceBasemap(); ensureMapSize(); });
+map.on('load', ensureMapSize);
+map.on('idle', ensureMapSize);
+map.once('load', () => {
+  const canvas = map.getCanvas && map.getCanvas();
+  if (canvas) {
+    canvas.addEventListener('webglcontextlost', ev => {
+      ev.preventDefault();
+      S.webgl.contextLost = true;
+      fallBackToMercator('context-lost');
+    });
+    canvas.addEventListener('webglcontextrestored', () => {
+      S.webgl.contextLost = false;
+      ensureMapSize();
+      applyProjection();
+    });
+  }
+});
 map.on('zoom', () => { S.zoom = map.getZoom(); });
+map.on('render', () => { if (S._lastSpriteFrame) paintAircraftSprites(); });
+S.jumpTo = (opts) => { try { map.jumpTo(opts); } catch (_) {} };
+S._map = map;
+
 map.on('dragstart', () => {
   if (S.follow) {
     S.follow = false;
@@ -147,19 +435,28 @@ const overlay = new MapboxOverlay({
   layers: [],
   getTooltip: ({ object }) => {
     if (!object) return null;
+    const tip = (html) => ({ html, className: 'katina-tip', style: { background: 'transparent', padding: '0', border: 'none', boxShadow: 'none' } });
     if (object.label && object.icao !== undefined) {
-      const sq = object.sq ? ` · sq ${object.sq}` : '';
-      return `${object.label} (${object.type_code || 'ACFT'})\n${object.alt ?? '?'} ft · ${object.gs ?? '?'} kt${sq}`;
+      const id = window.KatinaStatic ? KatinaStatic.resolveIdentity(object) : {};
+      const dest = id.destination || object.destination || '';
+      const typ = id.type_name || object.type_code || 'Aircraft';
+      return tip(`<div class="tip-cs">${esc(object.label)}</div>
+        <div class="tip-meta">${esc(typ)}${dest ? ' · ' + esc(dest) : ''}</div>
+        <div class="tip-row"><span>Alt</span><b>${object.alt != null ? Math.round(object.alt).toLocaleString() + ' ft' : '—'}</b></div>
+        <div class="tip-row"><span>GS</span><b>${object.gs != null ? Math.round(object.gs) + ' kt' : '—'}</b></div>
+        ${object.sq ? `<div class="tip-row"><span>Squawk</span><b>${esc(object.sq)}</b></div>` : ''}`);
     }
     if (object.ident && object.name) {
-      return `${object.ident} — ${object.name}\nLongest rwy: ${object.maxRwy || '?'} ft`;
+      return tip(`<div class="tip-cs">${esc(object.ident)}</div><div class="tip-meta">${esc(object.name)}</div>`);
     }
-    if (object.tfr_type) return `TFR: ${object.label}\nFL${object.floor_fl}–FL${object.ceiling_fl}`;
-    if (object.hazard) return `WX: ${object.label}\n${object.severity} · Top FL${object.top_fl}`;
+    if (object.tfr_type) return tip(`<div class="tip-cs">TFR ${esc(object.label || '')}</div><div class="tip-meta">FL${object.floor_fl}–FL${object.ceiling_fl}</div>`);
+    if (object.hazard) return tip(`<div class="tip-cs">WX ${esc(object.label || '')}</div><div class="tip-meta">${esc(object.severity || '')} · Top FL${object.top_fl || '—'}</div>`);
     return null;
   }
 });
 map.addControl(overlay);
+S._overlay = overlay;
+
 
 /* ==================== UTILITIES & HTTP HELPERS ==================== */
 function esc(s) {
@@ -282,7 +579,24 @@ function currentAircraftList() {
     return normalizeStaticRows(S.snap);
   }
   if (S.doc && S.doc.frames && S.doc.frames[S.i]) {
-    return normalizeStaticRows(S.doc.frames[S.i]);
+    const now = normalizeStaticRows(S.doc.frames[S.i]);
+    const frac = S.playing ? (S.interp || 0) : 0;
+    const nxt = S.doc.frames[S.i + 1];
+    if (!nxt || frac <= 0.001) return now;
+    const by = Object.fromEntries(normalizeStaticRows(nxt).map(a => [a.icao, a]));
+    return now.map(a => {
+      const b = by[a.icao];
+      if (!b || a.lat == null || b.lat == null) return a;
+      return {
+        ...a,
+        lat: lerp(a.lat, b.lat, frac),
+        lon: lerp(a.lon, b.lon, frac),
+        alt: (a.alt != null && b.alt != null) ? lerp(a.alt, b.alt, frac) : (b.alt ?? a.alt),
+        gs: (a.gs != null && b.gs != null) ? lerp(a.gs, b.gs, frac) : (b.gs ?? a.gs),
+        trk: lerpAngle(a.trk, b.trk, frac),
+        vr: (a.vr != null && b.vr != null) ? lerp(a.vr, b.vr, frac) : (b.vr ?? a.vr)
+      };
+    });
   }
   return [];
 }
@@ -316,10 +630,156 @@ function acColor(a, isEmg, isSel, isWatch) {
   if (isSel) return [0, 229, 255, 255];
   if (isEmg) return [239, 68, 68, 255];
   if (isWatch) return [250, 204, 21, 255];
-  if (a.alt == null || a.gnd) return [148, 163, 184, 195];
-  if (a.alt < 10000) return [56, 189, 248, 235];
-  if (a.alt < 25000) return [125, 211, 252, 235];
-  return [226, 242, 255, 235];
+  if (a.alt == null || a.gnd) return [210, 224, 240, 240];
+  if (a.alt < 10000) return [160, 230, 255, 255];
+  if (a.alt < 25000) return [190, 238, 255, 255];
+  return [236, 248, 255, 255];
+}
+
+function acIconColor(a, isEmg, isSel, isWatch) {
+  if (isEmg) return [255, 56, 56, 255];
+  if (isSel) return [154, 247, 255, 255];
+  if (isWatch) return [250, 220, 90, 255];
+  if (a.alt == null || a.gnd) return [220, 232, 245, 255];
+  return [232, 246, 255, 255];
+}
+
+const AC_TINT_CANVAS = document.createElement('canvas');
+
+function ensureIconCanvas() {
+  let c = document.getElementById('acIconCanvas');
+  const mapEl = $('map');
+  if (c && mapEl && c.parentElement === mapEl) return c;
+  if (c) c.remove();
+  c = document.createElement('canvas');
+  c.id = 'acIconCanvas';
+  c.setAttribute('aria-hidden', 'true');
+  if (mapEl) mapEl.appendChild(c);
+  return c;
+}
+
+function clearAircraftSprites() {
+  S._lastSpriteFrame = null;
+  const c = document.getElementById('acIconCanvas');
+  if (!c) return;
+  const ctx = c.getContext('2d');
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, c.width, c.height);
+}
+
+function projectAircraft(a) {
+  /* Project with the same viewport as deck.gl layers so icons sit on routes and glow rings.
+     MapLibre map.project diverges from deck on a pitched globe. */
+  const z = 0;
+  try {
+    const deckInst = S._overlay && S._overlay._deck;
+    const vp = deckInst && typeof deckInst.getViewports === 'function' && deckInst.getViewports()[0];
+    if (vp && typeof vp.project === 'function') {
+      const p = vp.project([a.lon, a.lat, z]);
+      if (p && Number.isFinite(p[0]) && Number.isFinite(p[1])) return { x: p[0], y: p[1] };
+    }
+  } catch (_) {}
+  try { return map.project([a.lon, a.lat]); } catch (_) { return null; }
+}
+
+function drawTintedSprite(ctx, img, mapping, size, fill, outline) {
+
+  const pad = 5;
+  const dim = Math.max(8, Math.ceil(size + pad * 2));
+  if (AC_TINT_CANVAS.width !== dim || AC_TINT_CANVAS.height !== dim) {
+    AC_TINT_CANVAS.width = dim;
+    AC_TINT_CANVAS.height = dim;
+  }
+  const t = AC_TINT_CANVAS.getContext('2d');
+  t.setTransform(1, 0, 0, 1, 0, 0);
+  t.clearRect(0, 0, dim, dim);
+  const x = pad, y = pad;
+  /* Dark outline: dilated silhouette, then source-in. */
+  t.drawImage(img, mapping.x, mapping.y, mapping.width, mapping.height, x - 2, y - 2, size + 4, size + 4);
+  t.globalCompositeOperation = 'source-in';
+  t.fillStyle = outline;
+  t.fillRect(0, 0, dim, dim);
+  t.globalCompositeOperation = 'source-over';
+  t.drawImage(img, mapping.x, mapping.y, mapping.width, mapping.height, x, y, size, size);
+  t.globalCompositeOperation = 'source-atop';
+  t.fillStyle = fill;
+  t.fillRect(x, y, size, size);
+  t.globalCompositeOperation = 'source-over';
+  ctx.drawImage(AC_TINT_CANVAS, -dim / 2, -dim / 2);
+}
+
+function paintAircraftSprites() {
+  const frame = S._lastSpriteFrame;
+  const canvas = document.getElementById('acIconCanvas') || (frame ? ensureIconCanvas() : null);
+  if (!canvas || !map) return;
+  const mapEl = $('map');
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const w = mapEl.clientWidth, h = mapEl.clientHeight;
+  const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+  if (canvas.width !== pw || canvas.height !== ph) {
+    canvas.width = pw;
+    canvas.height = ph;
+    canvas.style.width = w + 'px';
+    canvas.style.height = h + 'px';
+  }
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  if (!frame || !frame.ac || !frame.ac.length) return;
+  const img = S.iconAtlasImage;
+  if (!img || !img.complete || !img.naturalWidth) return;
+  const { ac, emSet, watchSet, pulse, sizes } = frame;
+  const bearing = (map.getBearing && map.getBearing()) || 0;
+  for (const a of ac) {
+    if (a.lon == null || a.lat == null) continue;
+    const p = projectAircraft(a);
+    if (!p || p.x < -48 || p.y < -48 || p.x > w + 48 || p.y > h + 48) continue;
+    const kind = iconKind(a);
+    const mapping = AC_ICON_MAPPING[kind];
+    if (!mapping) continue;
+    const isSel = a.label === S.sel;
+    const isEm = emSet.has(a.label);
+    const size = isSel ? sizes.sizeSel : isEm ? sizes.sizeEmg * pulse : sizes.sizeDefault;
+    const col = acIconColor(a, isEm, isSel, watchSet.has(a.label));
+    const fill = `rgb(${col[0]},${col[1]},${col[2]})`;
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    if (isSel || isEm || watchSet.has(a.label)) {
+      const r = size * 0.9 * (isEm ? pulse : 1);
+      const g = ctx.createRadialGradient(0, 0, Math.max(1, size * 0.22), 0, 0, r);
+      if (isEm) {
+        g.addColorStop(0, 'rgba(239,68,68,0.18)');
+        g.addColorStop(0.55, 'rgba(239,68,68,0.45)');
+        g.addColorStop(1, 'rgba(239,68,68,0)');
+      } else if (isSel) {
+        g.addColorStop(0, 'rgba(0,229,255,0.12)');
+        g.addColorStop(0.55, 'rgba(0,229,255,0.4)');
+        g.addColorStop(1, 'rgba(0,229,255,0)');
+      } else {
+        g.addColorStop(0, 'rgba(250,204,21,0.12)');
+        g.addColorStop(0.55, 'rgba(250,204,21,0.38)');
+        g.addColorStop(1, 'rgba(250,204,21,0)');
+      }
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(0, 0, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.72, 0, Math.PI * 2);
+      ctx.strokeStyle = isEm ? 'rgba(239,68,68,0.95)' : isSel ? 'rgba(0,229,255,0.9)' : 'rgba(250,204,21,0.9)';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+    ctx.rotate(((a.trk || 0) - bearing) * Math.PI / 180);
+    drawTintedSprite(ctx, img, mapping, size, fill, 'rgb(5,11,22)');
+    ctx.restore();
+  }
+}
+
+function drawAircraftSprites(ac, emSet, watchSet, pulse, sizes) {
+  ensureIconCanvas();
+  S._lastSpriteFrame = { ac, emSet, watchSet, pulse, sizes };
+  paintAircraftSprites();
 }
 
 /* ==================== WORLD AIRPORTS & RUNWAYS ==================== */
@@ -327,11 +787,19 @@ async function loadBundledAirports() {
   try {
     const raw = await getGz('data/airports.json.gz');
     const list = raw.airports || [];
-    S.airports = list.map(ap => ({
+    const cols = raw.columns || ['ident', 'iata', 'name', 'tier', 'lat', 'lon', 'elev_ft', 'runways'];
+    const hydrate = (ap) => {
+      if (!ap) return null;
+      if (!Array.isArray(ap) && ap.ident) return ap;
+      const o = {};
+      cols.forEach((c, i) => { o[c] = ap[i]; });
+      return o;
+    };
+    S.airports = list.map(hydrate).filter(Boolean).map(ap => ({
       ...ap,
-      maxRwy: Math.max(0, ...(ap.runways || []).map(r => r.length_ft || 0))
+      maxRwy: Math.max(0, ...((ap.runways || []).map(r => (Array.isArray(r) ? r[0] : r.length_ft) || 0)))
     }));
-    S.airportByIdent = Object.fromEntries(S.airports.map(a => [a.ident, a]));
+    S.airportByIdent = Object.fromEntries(S.airports.flatMap(a => [[a.ident, a], a.iata ? [a.iata, a] : []]));
   } catch (_) {
     S.airports = [];
   }
@@ -380,12 +848,12 @@ function buildTrails(acByIcao) {
       for (const r of fr.ac) {
         const icao = r[0];
         if (S.global && S.sel && (r[1] || r[0]) !== S.sel && (icao.charCodeAt(0) % 4 !== 0)) continue;
-        (paths[icao] ||= []).push([r[3], r[2], (r[4] || 0) * 0.3048 * (S.global ? 0 : 2.5)]);
+        (paths[icao] ||= []).push([r[3], r[2], 0]);
       }
     }
   } else if (S.flightDetail && S.flightDetail.history && S.flightDetail.aircraft) {
     const ic = S.flightDetail.aircraft.icao24;
-    paths[ic] = S.flightDetail.history.map(h => [h.lon, h.lat, (h.alt_ft || 0) * 0.3048 * 2.5]);
+    paths[ic] = S.flightDetail.history.map(h => [h.lon, h.lat, 0]);
   }
   return Object.entries(paths)
     .filter(([, p]) => p.length > 1)
@@ -397,6 +865,252 @@ function sectorGridPaths() {
   for (let lon = -180; lon <= 180; lon += 10) out.push({ path: [[lon, -80], [lon, 0], [lon, 80]] });
   for (let lat = -70; lat <= 70; lat += 10) out.push({ path: Array.from({ length: 37 }, (_, k) => [-180 + k * 10, lat]) });
   return out;
+}
+
+
+function haversineNm(lat1, lon1, lat2, lon2) {
+  const R = 3440.065, p = Math.PI / 180;
+  const dLat = (lat2 - lat1) * p, dLon = (lon2 - lon1) * p;
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(lat1 * p) * Math.cos(lat2 * p) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+function greatCirclePath(lon1, lat1, lon2, lat2, n = 64) {
+  const toV = (lat, lon) => {
+    const la = lat * Math.PI / 180, lo = lon * Math.PI / 180;
+    return [Math.cos(la) * Math.cos(lo), Math.cos(la) * Math.sin(lo), Math.sin(la)];
+  };
+  const a = toV(lat1, lon1), b = toV(lat2, lon2);
+  const dot = Math.max(-1, Math.min(1, a[0]*b[0]+a[1]*b[1]+a[2]*b[2]));
+  const om = Math.acos(dot) || 1e-6;
+  const out = [];
+  for (let i = 0; i <= n; i++) {
+    const t = i / n, s1 = Math.sin((1 - t) * om) / Math.sin(om), s2 = Math.sin(t * om) / Math.sin(om);
+    const x = a[0]*s1+b[0]*s2, y = a[1]*s1+b[1]*s2, z = a[2]*s1+b[2]*s2;
+    out.push([Math.atan2(y, x) * 180 / Math.PI, Math.atan2(z, Math.hypot(x, y)) * 180 / Math.PI]);
+  }
+  return out;
+}
+function lookupAirport(ident) {
+  if (!ident) return null;
+  const u = String(ident).toUpperCase();
+  return S.airportByIdent[u] || (S.airports || []).find(ap => ap.ident === u || ap.iata === u) || null;
+}
+function bearingDeg(lat1, lon1, lat2, lon2) {
+  const p = Math.PI / 180;
+  const y = Math.sin((lon2-lon1)*p) * Math.cos(lat2*p);
+  const x = Math.cos(lat1*p)*Math.sin(lat2*p) - Math.sin(lat1*p)*Math.cos(lat2*p)*Math.cos((lon2-lon1)*p);
+  return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+}
+
+function buildDrivingRoute(selAc, zM, dense) {
+  if (!selAc) { if ($('routeHud')) $('routeHud').classList.add('hidden'); return []; }
+  const layers = [];
+  const trails = buildTrails({ [selAc.icao]: selAc }).filter(d => d.label === selAc.label || d.icao === selAc.icao);
+  let flown = (trails[0] && trails[0].path) ? trails[0].path.slice() : [];
+  const here = [selAc.lon, selAc.lat, zM(selAc)];
+  if (flown.length) flown[flown.length - 1] = here;
+  else flown.push(here);
+
+  if (flown.length > 1) {
+    layers.push(new PathLayer({ id: 'route-flown-case', data: [{ path: flown }], getPath: d => d.path, getColor: [5, 12, 28, 235], widthMinPixels: 8, widthMaxPixels: 14, billboard: true }));
+    layers.push(new PathLayer({ id: 'route-flown', data: [{ path: flown }], getPath: d => d.path, getColor: [226, 232, 240, 255], widthMinPixels: 3.6, widthMaxPixels: 7, billboard: true }));
+  }
+
+  const id = window.KatinaStatic ? KatinaStatic.resolveIdentity(selAc) : {};
+  const destIdent = id.destination || selAc.destination;
+  const destAp = lookupAirport(destIdent);
+  let pred = [];
+  if (destAp && destAp.lat != null) {
+    pred = greatCirclePath(selAc.lon, selAc.lat, destAp.lon, destAp.lat, 48).map(([lo, la], i, arr) => {
+      const t = i / Math.max(1, arr.length - 1);
+      const alt = (selAc.alt || 0) * (1 - t) + (destAp.elev_ft || 0) * t;
+      return [lo, la, 0];
+    });
+  } else if (window.KatinaStatic) {
+    const cone = KatinaStatic.computeTrajectoryCone(selAc, 420, 8);
+    pred = (cone.points || []).map(p => [p[0], p[1], 0]);
+  }
+  if (pred.length > 1) {
+    /* fading uncertainty band */
+    if (destAp) {
+      const band = [];
+      const half = Math.max(2.5, (selAc.gs || 400) * 0.02);
+      pred.forEach((p, i) => {
+        const t = i / (pred.length - 1);
+        const brg = i < pred.length - 1 ? bearingDeg(p[1], p[0], pred[i+1][1], pred[i+1][0]) : bearingDeg(pred[i-1][1], pred[i-1][0], p[1], p[0]);
+        const [lla, llo] = (window.KatinaStatic ? KatinaStatic.destination(p[1], p[0], (brg + 90) % 360, half * (0.4 + t * 1.6)) : [p[1], p[0]]);
+        const [rla, rlo] = (window.KatinaStatic ? KatinaStatic.destination(p[1], p[0], (brg + 270) % 360, half * (0.4 + t * 1.6)) : [p[1], p[0]]);
+        band.push({ i, left: [llo, lla], right: [rlo, rla] });
+      });
+      const ring = band.map(b => b.left).concat(band.slice().reverse().map(b => b.right));
+      if (ring.length > 4) {
+        layers.push(new PolygonLayer({
+          id: 'route-uncertainty',
+          data: [{ poly: ring }],
+          getPolygon: d => d.poly,
+          getFillColor: [0, 229, 255, 28],
+          stroked: false
+        }));
+      }
+    }
+    layers.push(new PathLayer({ id: 'route-pred-case', data: [{ path: pred }], getPath: d => d.path, getColor: [0, 70, 90, 230], widthMinPixels: 9, billboard: true }));
+    layers.push(new PathLayer({ id: 'route-pred', data: [{ path: pred }], getPath: d => d.path, getColor: [0, 229, 255, 255], widthMinPixels: 4.2, billboard: true }));
+    /* traveling pulse */
+    const head = pred[Math.min(pred.length - 1, Math.floor((Date.now() / 80) % pred.length))];
+    layers.push(new ScatterplotLayer({
+      id: 'route-pulse',
+      data: [head],
+      getPosition: d => d,
+      getFillColor: [174, 248, 255, 240],
+      radiusUnits: 'pixels',
+      getRadius: 5,
+      radiusMinPixels: 4
+    }));
+    /* turn arrows */
+    const arrows = [];
+    for (let i = 6; i < pred.length - 2; i += 8) {
+      const a = pred[i], b = pred[i + 1];
+      arrows.push({ pos: a, angle: -bearingDeg(a[1], a[0], b[1], b[0]) });
+    }
+    if (arrows.length) {
+      layers.push(new TextLayer({
+        id: 'route-arrows',
+        data: arrows,
+        getPosition: d => d.pos,
+        getText: () => '➤',
+        getAngle: d => d.angle,
+        getSize: 14,
+        getColor: [174, 248, 255, 230],
+        billboard: false
+      }));
+    }
+    const destNm = destAp ? haversineNm(selAc.lat, selAc.lon, destAp.lat, destAp.lon) : (pred.length ? haversineNm(selAc.lat, selAc.lon, pred[pred.length-1][1], pred[pred.length-1][0]) : 0);
+    const etaMin = selAc.gs > 30 ? (destNm / selAc.gs) * 60 : null;
+    const eta = etaMin == null ? '—' : (etaMin >= 60 ? `${Math.floor(etaMin / 60)}h ${Math.round(etaMin % 60)}m` : `${Math.round(etaMin)}m`);
+    if ($('routeHud')) {
+      $('routeHud').classList.remove('hidden');
+      const destLabel = destIdent || 'Ahead';
+      $('routeHud').innerHTML = `<div class="route-chip"><b>${esc(destLabel)}</b><span class="dim">${destNm.toFixed(0)} NM remaining</span><b>${esc(eta)}</b><span class="dim">ETE</span></div>`;
+    }
+  } else if ($('routeHud')) {
+    $('routeHud').classList.add('hidden');
+  }
+  return layers;
+}
+
+function syncChromeLayout() {
+  const tb = $('topbar'), bn = $('opsBanner');
+  if (tb) document.documentElement.style.setProperty('--topbar-h', `${tb.offsetHeight}px`);
+  if (bn) document.documentElement.style.setProperty('--banner-h', `${bn.offsetHeight}px`);
+}
+
+/* Synthesized ATC radio (never a LiveATC rebroadcast). */
+const Radio = {
+  on: false, volume: 0.8, freq: 'auto', lastKey: '', lastTs: 0, captions: [],
+  ctx: null, filt: null
+};
+function radioAudioGraph() {
+  if (Radio.ctx) return Radio.ctx;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  const ctx = new AC();
+  const bp = ctx.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = 1800; bp.Q.value = 0.85;
+  const gain = ctx.createGain(); gain.gain.value = Radio.volume * 0.35;
+  bp.connect(gain); gain.connect(ctx.destination);
+  Radio.ctx = ctx; Radio.filt = { bp, gain };
+  return ctx;
+}
+function radioSquelch(open) {
+  const ctx = radioAudioGraph();
+  if (!ctx || !Radio.filt) return;
+  const n = ctx.createBuffer(1, ctx.sampleRate * 0.12, ctx.sampleRate);
+  const d = n.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.exp(-i / (d.length * 0.4));
+  const src = ctx.createBufferSource(); src.buffer = n; src.connect(Radio.filt.bp);
+  src.start();
+}
+function radioSpeak(role, text, freq) {
+  const cap = $('radioCaptions');
+  if (cap) {
+    cap.classList.remove('hidden');
+    cap.innerHTML = `<span class="who">${esc(role)} · ${esc(freq)} · SYNTHESIZED</span>${esc(text)}`;
+  }
+  Radio.captions.push({ role, text, freq, t: Date.now() });
+  if (!Radio.on || Radio.volume <= 0) return;
+  const synth = window.speechSynthesis;
+  if (!synth) return;
+  radioSquelch(true);
+  const u = new SpeechSynthesisUtterance(text);
+  const voices = synth.getVoices() || [];
+  const male = voices.find(v => /Daniel|David|Google UK English Male|Alex|English Male/i.test(v.name));
+  const female = voices.find(v => /Samantha|Sarah|Google UK English Female|Victoria|English Female/i.test(v.name));
+  u.voice = role === 'ATC' ? (female || voices[0] || null) : (male || voices[1] || voices[0] || null);
+  u.rate = 1.02; u.pitch = role === 'ATC' ? 1.05 : 0.88; u.volume = Radio.volume;
+  u.onend = () => radioSquelch(false);
+  try { synth.speak(u); } catch (_) {}
+}
+function spokenCallsign(cs) {
+  const m = String(cs || '').toUpperCase().match(/^([A-Z]{3})(\d+[A-Z]?)$/);
+  const AIR = { FDB: 'Flydubai', UAE: 'Emirates', QTR: 'Qatar', TAM: 'LATAM', GFA: 'Gulf Air', JZR: 'Jazeera', AFL: 'Aeroflot', KAC: 'Kuwait Air', BAW: 'Speedbird', RCH: 'Reach', MSC: 'Air Cairo' };
+  if (m) return `${AIR[m[1]] || m[1]} ${m[2].split('').join(' ')}`;
+  return String(cs).split('').join(' ');
+}
+function pickFreq(ac, kind) {
+  if (Radio.freq !== 'auto') return Radio.freq;
+  if (kind === 'emergency') return 'GUARD';
+  if (!ac || ac.gnd || (ac.alt != null && ac.alt < 3000)) return 'TWR';
+  if (ac.alt != null && ac.alt < 18000) return 'APP';
+  return 'CTR';
+}
+function freqLabel(code) {
+  return ({ GUARD: '121.5', TWR: '118.3', APP: '119.7', CTR: '128.1', GND: '121.8', auto: 'AUTO' })[code] || code;
+}
+function maybeRadioCall(acList, emSet, frameObj) {
+  if (!Radio.on) return;
+  const now = Date.now();
+  if (now - Radio.lastTs < 6000) return;
+  const sel = S.sel && acList.find(a => a.label === S.sel);
+  const emg = acList.find(a => emSet.has(a.label));
+  const focus = emg || sel || acList[0];
+  if (!focus) return;
+  const events = (frameObj && frameObj.events) || [];
+  let kind = 'traffic', text = '', role = 'ATC';
+  if (emg && Radio.lastKey !== 'emg-' + emg.label) {
+    kind = 'emergency'; role = 'PILOT';
+    text = `${spokenCallsign(emg.label)}, squawk seven seven zero zero, declaring an emergency, ${Math.round((emg.alt || 0) / 100) * 100} feet.`;
+    Radio.lastKey = 'emg-' + emg.label;
+  } else if (events.length && Radio.lastKey !== 'ev-' + (events[0].type || events[0].kind || '') + S.i) {
+    kind = 'event';
+    text = `${spokenCallsign(focus.label)}, ${String(events[0].type || events[0].kind || 'update').replace(/_/g, ' ')}.`;
+    Radio.lastKey = 'ev-' + S.i;
+  } else if (focus.vr > 400 && Radio.lastKey !== 'cl-' + focus.label + Math.round(focus.alt / 1000)) {
+    text = `${spokenCallsign(focus.label)}, climb and maintain flight level ${String(Math.round((focus.alt || 0) / 100)).padStart(3, '0')}.`;
+    Radio.lastKey = 'cl-' + focus.label + Math.round(focus.alt / 1000);
+  } else if (focus.vr < -400 && Radio.lastKey !== 'ds-' + focus.label + Math.round(focus.alt / 1000)) {
+    text = `${spokenCallsign(focus.label)}, descend and maintain ${Math.max(0, Math.round((focus.alt || 0) / 100) * 100)} feet, altimeter two niner niner two.`;
+    Radio.lastKey = 'ds-' + focus.label + Math.round(focus.alt / 1000);
+  } else if (Radio.lastKey !== 'id-' + focus.label + Math.floor(S.i / 8)) {
+    role = 'PILOT';
+    text = `${pickFreq(focus) === 'TWR' ? 'Tower' : 'Approach'}, ${spokenCallsign(focus.label)}, level ${Math.round((focus.alt || 0) / 100) * 100}, ${Math.round(focus.gs || 0)} knots.`;
+    Radio.lastKey = 'id-' + focus.label + Math.floor(S.i / 8);
+  } else return;
+  Radio.lastTs = now;
+  radioSpeak(role, text, freqLabel(pickFreq(focus, kind)));
+}
+function initRadioDock() {
+  const play = $('radioPlayBtn'), vol = $('radioVolume'), freq = $('radioFreq'), link = $('liveAtcLink');
+  if (!play) return;
+  play.onclick = () => {
+    Radio.on = !Radio.on;
+    play.setAttribute('aria-pressed', Radio.on ? 'true' : 'false');
+    play.textContent = Radio.on ? 'Mute' : 'Radio';
+    if (Radio.on) {
+      radioAudioGraph();
+      radioSpeak('ATC', 'Synthesized radio online. This is not a live ATC recording.', freqLabel(Radio.freq));
+    } else if (window.speechSynthesis) speechSynthesis.cancel();
+  };
+  if (vol) vol.oninput = e => { Radio.volume = +e.target.value; if (Radio.filt) Radio.filt.gain.gain.value = Radio.volume * 0.35; };
+  if (freq) freq.onchange = e => { Radio.freq = e.target.value; };
 }
 
 /* ==================== MAIN 3D GLOBE & CONSOLE RENDERER ==================== */
@@ -430,8 +1144,8 @@ function render(onlyGlobe = false) {
 
   const ac = applyFilters(rawAc, emSet);
   const watchSet = new Set(S.watchlist);
-  const dense = ac.length > 1800 && map.getZoom() < 5.0;
-  const exag = dense ? 0 : 2.5;
+  const dense = ac.length > 1500 && map.getZoom() < 5.5;
+  const exag = 0; /* keep icons, rings and routes on the globe surface so silhouettes stay aligned */
   const zM = a => dense ? 0 : (a.alt || 0) * 0.3048 * exag;
 
   /* Chase / Follow Camera */
@@ -516,10 +1230,10 @@ function render(onlyGlobe = false) {
         data: apOut,
         pickable: true,
         getPosition: d => [d.lon, d.lat],
-        getFillColor: d => d.tier === 1 ? [0, 229, 255, 150] : [148, 163, 184, 110],
-        getRadius: d => d.tier === 1 ? 3500 : 1800,
-        radiusMinPixels: 2,
-        radiusMaxPixels: 6
+        getFillColor: d => d.tier === 1 ? [0, 160, 180, 80] : [80, 98, 120, 60],
+        getRadius: d => d.tier === 1 ? 2200 : 1200,
+        radiusMinPixels: 1.5,
+        radiusMaxPixels: 4
       }));
     }
     if (rwyOut.length) {
@@ -614,6 +1328,8 @@ function render(onlyGlobe = false) {
       }
     }
   }
+  if (selAc) layers.push(...buildDrivingRoute(selAc, zM, dense));
+  else if ($('routeHud')) $('routeHud').classList.add('hidden');
 
   /* 9. Diversion Vector Preview */
   if (S.previewDiversion && selAc) {
@@ -660,8 +1376,11 @@ function render(onlyGlobe = false) {
     }));
   }
 
-  /* 12. Aircraft Layer: Smooth Scatterplot at 12k+ global scale, Rotatable Swept-Wing Planform Icons when regional/zoomed */
-  if (dense) {
+  /* 12. Aircraft: silhouette icons from the shipped atlas. Dots only at extreme global zoom.
+     deck.gl IconLayer (mask:true) is used when the atlas is ready; a 2D sprite overlay is
+     also painted so silhouettes stay visible on MapLibre globe + WebKit + GitHub Pages. */
+  const pulse = 1 + 0.12 * Math.sin(Date.now() / 260);
+  if (dense || (ac.length > 2000 && map.getZoom() < 6.0)) {
     layers.push(new ScatterplotLayer({
       id: 'aircraft-global-dots',
       data: ac,
@@ -669,25 +1388,52 @@ function render(onlyGlobe = false) {
       getPosition: a => [a.lon, a.lat, 0],
       getFillColor: a => acColor(a, emSet.has(a.label), a.label === S.sel, watchSet.has(a.label)),
       getRadius: a => (a.label === S.sel || emSet.has(a.label)) ? 5500 : 1600,
-      radiusMinPixels: 1.6,
-      radiusMaxPixels: 8,
+      radiusMinPixels: 2.2,
+      radiusMaxPixels: 10,
       onClick: ({ object }) => { if (object) selectFlight(object.label, false); }
     }));
+    clearAircraftSprites();
   } else {
-    layers.push(new IconLayer({
-      id: 'aircraft-icons',
+    const mobileIcons = typeof isMobileLayout === 'function' && isMobileLayout();
+    const sizeDefault = mobileIcons ? 22 : 26;
+    const sizeEmg = mobileIcons ? 24 : 28;
+    const sizeSel = mobileIcons ? 28 : 32;
+    /* Sprite atlas is drawn on a 2D overlay (same PNG used as a mask atlas) so silhouettes
+       stay visible on MapLibre globe + WebKit. Glow ring is painted around the icon. */
+    const glowAc = ac.filter(a => a.label === S.sel || emSet.has(a.label) || watchSet.has(a.label));
+    if (glowAc.length) {
+      layers.push(new ScatterplotLayer({
+        id: 'aircraft-glow',
+        data: glowAc,
+        getPosition: a => [a.lon, a.lat, zM(a)],
+        getFillColor: [0, 0, 0, 0],
+        getLineColor: a => a.label === S.sel ? [0, 229, 255, 230] : emSet.has(a.label) ? [239, 68, 68, 240] : [250, 204, 21, 220],
+        getRadius: 1,
+        radiusUnits: 'pixels',
+        radiusMinPixels: 22,
+        radiusMaxPixels: 36,
+        stroked: true,
+        filled: false,
+        lineWidthMinPixels: 2,
+        parameters: { depthTest: false },
+        updateTriggers: { getLineColor: S.sel }
+      }));
+    }
+    layers.push(new ScatterplotLayer({
+      id: 'aircraft-pick',
       data: ac,
       pickable: true,
-      iconAtlas: AC_ICON_URL,
-      iconMapping: AC_ICON_MAPPING,
-      getIcon: () => 'plane',
       getPosition: a => [a.lon, a.lat, zM(a)],
-      getSize: a => a.label === S.sel ? 26 : emSet.has(a.label) ? 23 : 18,
-      getAngle: a => -(a.trk || 0),
-      getColor: a => acColor(a, emSet.has(a.label), a.label === S.sel, watchSet.has(a.label)),
-      billboard: true,
+      getFillColor: [255, 255, 255, 1],
+      getRadius: 1,
+      radiusUnits: 'pixels',
+      radiusMinPixels: 14,
+      radiusMaxPixels: 36,
+      parameters: { depthTest: false },
       onClick: ({ object }) => { if (object) selectFlight(object.label, false); }
     }));
+    drawAircraftSprites(ac, emSet, watchSet, pulse, { sizeDefault, sizeEmg, sizeSel });
+
 
     if (ac.length <= 450 || map.getZoom() >= 6.5) {
       layers.push(new TextLayer({
@@ -696,9 +1442,10 @@ function render(onlyGlobe = false) {
         getPosition: a => [a.lon, a.lat, zM(a)],
         getText: a => a.label,
         getSize: a => a.label === S.sel ? 12.5 : 10.5,
-        getColor: a => a.label === S.sel ? [0, 229, 255, 255] : emSet.has(a.label) ? [254, 202, 202, 245] : [226, 232, 240, 195],
-        getPixelOffset: [0, -16],
-        fontFamily: 'JetBrains Mono, ui-monospace, monospace'
+        getColor: a => a.label === S.sel ? [0, 229, 255, 255] : emSet.has(a.label) ? [254, 202, 202, 245] : [236, 244, 255, 230],
+        getPixelOffset: [0, -20],
+        fontFamily: 'JetBrains Mono, ui-monospace, monospace',
+        parameters: { depthTest: false }
       }));
     }
   }
@@ -715,6 +1462,18 @@ function render(onlyGlobe = false) {
     $('scrub').value = S.i;
   }
 
+  syncChromeLayout();
+  maybeRadioCall(ac, emSet, frameObj);
+  const liveLink = $('liveAtcLink');
+  if (liveLink) {
+    const icao = (S.doc && S.doc.meta && S.doc.meta.primary_airport) || (selAc && window.KatinaStatic && (KatinaStatic.resolveIdentity(selAc).destination || '')) || '';
+    if (S.mode === 'live' && icao) {
+      liveLink.href = `https://www.liveatc.net/search/?icao=${encodeURIComponent(icao)}`;
+      liveLink.classList.remove('hidden');
+    } else {
+      liveLink.classList.add('hidden');
+    }
+  }
   renderWatchlist(byLabel, emSet);
   renderEmergenciesPanel(rawEmergencies, rawAc, byLabel, conf);
   renderAdvisoriesPanel();
@@ -858,7 +1617,7 @@ function diversionCardHtml(d) {
 
 /* ==================== FLIGHT DOSSIER & OPS DATA RENDERER ==================== */
 function buildStaticFlightDossier(a, conf, emSet) {
-  const ident = KatinaStatic.resolveIdentity(a);
+  const ident = window.KatinaStatic ? KatinaStatic.resolveIdentity(a) : {};
   const elapsed = S.mode === 'scenario' ? S.simElapsed : (S.doc && S.doc.frames ? Math.max(0, (S.doc.frames[S.i].t - S.doc.frames[0].t)) : 0);
   const ops = KatinaStatic.estimateOpsData(a, S.mode, elapsed, S.simOverrides[a.label]);
   const metars = (S.doc && S.doc.metars) || {};
@@ -937,7 +1696,7 @@ function renderFlightPanel(byLabel = {}, conf = [], emSet = new Set(), allAc = [
           <b class="mono">${esc(a.label)}</b>
           <span class="pill ${emSet.has(a.label) ? 'bad' : 'cyan'}">${esc(a.sq && EMSQ.has(a.sq) ? 'SQ ' + a.sq : (id.type_code || a.type_code || 'ACFT'))}</span>
         </div>
-        <div class="tiny dim mono">${esc(id.registration || a.icao)} · ${esc(id.flight_number || a.label)} · ${a.alt ?? '?'} ft · ${a.gs ?? '?'} kt</div>
+        <div class="tiny dim mono">${esc((id.registration && !String(id.registration).includes('undefined') ? id.registration : (a.registration || a.icao)))} · ${esc(id.flight_number || a.flight_number || a.label)} · ${a.alt != null ? Math.round(a.alt) : '?'} ft · ${a.gs != null ? Math.round(a.gs) : '?'} kt</div>
       </div>`;
     }).join('') || '<div class="dim small">No aircraft in current filter view.</div>';
     $('notableFlightsList').querySelectorAll('[data-pick-cs]').forEach(c => {
@@ -1409,7 +2168,7 @@ async function sendCopilotChat(message, injectTest = null) {
   const selAc = S.sel ? acList.find(a => a.label === S.sel) : acList[0];
   if (injectTest === 'clearance' || injectTest === 'ghost_callsign') {
     const reason = injectTest === 'clearance'
-      ? 'prohibited control phraseology ("cleared to land") blocked — Katina is advisory only'
+      ? 'prohibited control phraseology ("cleared to land") blocked — a qualified controller stays in command'
       : 'callsign GHOST999 not present in active surveillance snapshot';
     appendChatTurn({
       prompt: message,
@@ -1543,11 +2302,19 @@ async function loadReplay(name, initialFrame = 0) {
   }
 
   const m = S.doc.meta || {};
-  if (S.global) map.flyTo({ center: [-20, 25], zoom: 1.55, pitch: 18, bearing: 0, duration: 900 });
-  else if (m.lon != null && m.lat != null) map.flyTo({ center: [m.lon, m.lat], zoom: m.radius_nm > 100 ? 6 : 8, pitch: 50, bearing: -10, duration: 900 });
+  if (S.global && !S.sel) map.flyTo({ center: [-20, 25], zoom: 1.55, pitch: 18, bearing: 0, duration: 900 });
+  else if (!S.sel && m.lon != null && m.lat != null) map.flyTo({ center: [m.lon, m.lat], zoom: m.radius_nm > 100 ? 6.6 : 8.4, pitch: 56, bearing: -16, duration: 1400 });
 
-  if (S.sel) selectFlight(S.sel, false);
-  else render();
+  if (S.sel) {
+    selectFlight(S.sel, false);
+    const ac = currentAircraftList().find(a => a.label === S.sel);
+    if (ac && ac.lat != null) {
+      const id = window.KatinaStatic ? KatinaStatic.resolveIdentity(ac) : {};
+      const dest = lookupAirport(id.destination || ac.destination);
+      const brg = dest ? bearingDeg(ac.lat, ac.lon, dest.lat, dest.lon) : (ac.trk || -16);
+      map.flyTo({ center: [ac.lon, ac.lat], zoom: 7.3, pitch: 58, bearing: brg - 180, duration: 1600 });
+    }
+  } else render();
 }
 
 async function switchToLiveMode() {
@@ -1886,6 +2653,7 @@ $('modeScenario').onclick = switchToScenarioMode;
 $('play').onclick = () => {
   S.playing = !S.playing;
   $('play').innerHTML = S.playing ? '&#10074;&#10074;' : '&#9654;';
+  syncMobilePlayBtn();
 };
 $('scrub').oninput = async e => {
   S.i = +e.target.value;
@@ -2003,9 +2771,90 @@ $('chatChips').querySelectorAll('[data-inject]').forEach(c => {
 /* Role, Auth & Share */
 $('roleSelect').onchange = e => applyRoleView(e.target.value);
 $('shareBtn').onclick = copyShareLink;
-$('mobileSwitchBtn').onclick = () => {
-  document.body.dataset.mobileDrawer = document.body.dataset.mobileDrawer === 'right' ? 'left' : 'right';
-};
+
+function isMobileLayout() {
+  return window.matchMedia('(max-width: 1023px)').matches && !document.body.classList.contains('force-desktop');
+}
+
+function setMobilePanel(name) {
+  if (!name || document.body.dataset.mobilePanel === name) delete document.body.dataset.mobilePanel;
+  else document.body.dataset.mobilePanel = name;
+  document.querySelectorAll('.mobile-nav [data-mobile-panel]').forEach(btn => {
+    btn.classList.toggle('active', document.body.dataset.mobilePanel === btn.dataset.mobilePanel);
+  });
+  requestAnimationFrame(ensureMapSize);
+}
+
+function placeMobileChrome() {
+  const cluster = $('commandCluster');
+  const topbar = $('topbar');
+  const search = $('searchWrap');
+  if (!cluster || !topbar || !search) return;
+  if (isMobileLayout()) {
+    if (cluster.parentElement !== document.body) document.body.appendChild(cluster);
+    if (search.parentElement !== topbar) topbar.appendChild(search);
+  } else {
+    if (cluster.parentElement !== topbar) topbar.appendChild(cluster);
+    const fstat = $('fstat');
+    if (fstat && search.previousElementSibling !== fstat) fstat.after(search);
+    delete document.body.dataset.mobilePanel;
+    document.querySelectorAll('.mobile-nav [data-mobile-panel]').forEach(btn => btn.classList.remove('active'));
+  }
+  requestAnimationFrame(ensureMapSize);
+}
+
+function applyDesktopView(on, persist = true) {
+  document.body.classList.toggle('force-desktop', on);
+  document.documentElement.classList.toggle('force-desktop', on);
+  const btn = $('desktopViewBtn');
+  if (btn) {
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    btn.classList.toggle('active', on);
+    btn.textContent = on ? 'Mobile view' : 'Desktop view';
+  }
+  if (persist) {
+    try { localStorage.setItem('katina_desktop_view', on ? '1' : '0'); } catch (_) {}
+  }
+  placeMobileChrome();
+}
+
+function syncMobilePlayBtn() {
+  const b = $('mobilePlayBtn');
+  if (!b) return;
+  b.textContent = S.playing ? 'Pause' : 'Play';
+  b.classList.toggle('active', !!S.playing);
+}
+
+function initMobileChrome() {
+  if (document.body.classList.contains('force-desktop')) applyDesktopView(true, false);
+  else placeMobileChrome();
+  const mq = window.matchMedia('(max-width: 1023px)');
+  if (mq.addEventListener) mq.addEventListener('change', placeMobileChrome);
+  else if (mq.addListener) mq.addListener(placeMobileChrome);
+  window.addEventListener('orientationchange', () => setTimeout(placeMobileChrome, 250));
+  if (window.visualViewport) visualViewport.addEventListener('resize', ensureMapSize);
+  document.querySelectorAll('.mobile-nav [data-mobile-panel]').forEach(btn => {
+    btn.onclick = () => setMobilePanel(btn.dataset.mobilePanel);
+  });
+  if ($('mobileSheetBackdrop')) $('mobileSheetBackdrop').onclick = () => setMobilePanel(null);
+  if ($('desktopViewBtn')) {
+    $('desktopViewBtn').onclick = () => applyDesktopView(!document.body.classList.contains('force-desktop'));
+  }
+  if ($('mobilePlayBtn')) $('mobilePlayBtn').onclick = () => $('play').click();
+  if ($('opsBannerToggle')) {
+    $('opsBannerToggle').onclick = () => {
+      const exp = document.body.classList.toggle('banner-expanded');
+      $('opsBannerToggle').setAttribute('aria-expanded', exp ? 'true' : 'false');
+      $('opsBannerToggle').textContent = exp ? 'Less' : 'More';
+    };
+  }
+  syncMobilePlayBtn();
+}
+
+if ($('mobileSwitchBtn')) {
+  $('mobileSwitchBtn').onclick = () => setMobilePanel(document.body.dataset.mobilePanel === 'right' ? 'left' : 'right');
+}
+initMobileChrome();
 $('logoReset').onclick = e => {
   e.preventDefault();
   S.follow = false;
@@ -2059,25 +2908,37 @@ $('saveApiKeyBtn').onclick = async () => {
   }
 };
 
-/* Animation Loop */
+/* Animation Loop — 60fps interpolated motion between replay ticks */
 let lastStepTs = 0;
 let lastRenderTs = 0;
+let lastFullTs = 0;
 function animationLoop(ts) {
+  const interval = 1000 / Math.max(0.25, S.speed);
   if (S.playing) {
-    const interval = 1000 / Math.max(1, S.speed);
-    if (ts - lastStepTs >= interval) {
-      lastStepTs = ts;
-      if (S.mode === 'replay' && S.doc && S.doc.frames && S.doc.frames.length) {
+    if (!lastStepTs) lastStepTs = ts;
+    if (S.mode === 'replay' && S.doc && S.doc.frames && S.doc.frames.length) {
+      let u = (ts - lastStepTs) / interval;
+      while (u >= 1) {
+        lastStepTs += interval;
         S.i = (S.i + 1) % S.doc.frames.length;
-        $('scrub').value = S.i;
-      } else if (S.mode === 'scenario') {
+        u = (ts - lastStepTs) / interval;
+      }
+      S.interp = Math.max(0, Math.min(1, u));
+      if ($('scrub')) $('scrub').value = S.i;
+    } else if (S.mode === 'scenario') {
+      if (ts - lastStepTs >= interval) {
+        lastStepTs = ts;
         stepScenarioOnce();
       }
-      render();
     }
-  } else if (ts - lastRenderTs > (S.global ? 650 : 220)) {
-    lastRenderTs = ts;
-    render(true);
+    if (ts - lastFullTs > 240) { lastFullTs = ts; render(); }
+    else if (ts - lastRenderTs > 16) { lastRenderTs = ts; render(true); }
+  } else {
+    S.interp = 0;
+    if (ts - lastRenderTs > (S.global ? 400 : 32)) {
+      lastRenderTs = ts;
+      render(true);
+    }
   }
   requestAnimationFrame(animationLoop);
 }
@@ -2085,6 +2946,9 @@ function animationLoop(ts) {
 /* ==================== BOOTSTRAP ==================== */
 (async function boot() {
   applyRoleView(S.role);
+  syncChromeLayout();
+  initRadioDock();
+  window.addEventListener('resize', syncChromeLayout);
 
   /* 1. Probe backend health */
   try {
@@ -2144,5 +3008,8 @@ function animationLoop(ts) {
   }
 
   if (S.playing) $('play').innerHTML = '&#10074;&#10074;';
+  syncMobilePlayBtn();
+  placeMobileChrome();
+  ensureMapSize();
   requestAnimationFrame(animationLoop);
 })();

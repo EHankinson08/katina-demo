@@ -1,4 +1,6 @@
 :root {
+  --topbar-h: 52px;
+  --banner-h: 32px;
   --navy-950: #040814;
   --navy-900: #071022;
   --navy-850: #0b1730;
@@ -34,17 +36,27 @@ html, body {
   margin: 0;
   height: 100%;
   width: 100%;
-  background: radial-gradient(circle at 50% 25%, #0c1a38 0%, var(--navy-950) 72%);
+  background: radial-gradient(circle at 50% 18%, #102038 0%, var(--navy-950) 70%);
   color: var(--fg);
-  font: 12.5px/1.45 var(--sans);
+  font: 13px/1.45 var(--sans);
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 #map {
   position: absolute;
   inset: 0;
   z-index: 1;
+}
+
+#acIconCanvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 2;
 }
 
 .mono { font-family: var(--mono); }
@@ -72,9 +84,10 @@ html, body {
   z-index: 30;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 6px 12px;
+  gap: 8px;
+  padding: 5px 12px;
   flex-wrap: wrap;
+  transition: box-shadow 0.2s ease, border-color 0.2s ease;
 }
 
 .brand-wrap {
@@ -94,7 +107,7 @@ html, body {
 }
 
 .katina-logo svg {
-  height: 28px;
+  height: 34px;
   width: auto;
   display: block;
 }
@@ -161,9 +174,9 @@ html, body {
 /* Search Omnibox */
 .search-box {
   position: relative;
-  flex: 1 1 210px;
-  max-width: 310px;
-  min-width: 170px;
+  flex: 1 1 180px;
+  max-width: 260px;
+  min-width: 140px;
 }
 
 .search-input-wrap {
@@ -296,20 +309,21 @@ button:hover {
 /* ==================== OPERATIONAL BANNER & WATCHLIST ==================== */
 .ops-banner {
   position: absolute;
-  top: 56px;
+  top: calc(10px + var(--topbar-h) + 4px);
   left: 10px;
   right: 10px;
   z-index: 25;
   padding: 5px 12px;
   border-radius: 9px;
-  background: rgba(7, 18, 38, 0.9);
+  background: rgba(7, 18, 38, 0.92);
   border: 1px solid rgba(0, 229, 255, 0.28);
   color: #dbeafe;
-  font-size: 11px;
-  line-height: 1.35;
+  font-size: 11.5px;
+  line-height: 1.4;
   display: flex;
   align-items: center;
   gap: 8px;
+  transition: background 0.2s ease;
 }
 .ops-banner-tag {
   background: rgba(0, 229, 255, 0.16);
@@ -326,7 +340,7 @@ button:hover {
 
 .watchlist-bar {
   position: absolute;
-  top: 96px;
+  top: calc(10px + var(--topbar-h) + 6px);
   left: 372px;
   right: 402px;
   z-index: 22;
@@ -367,12 +381,13 @@ button:hover {
 /* ==================== DOCKED CONSOLE PANELS ==================== */
 .console-panel {
   position: absolute;
-  top: 96px;
-  bottom: 54px;
+  top: calc(10px + var(--topbar-h) + var(--banner-h) + 10px);
+  bottom: 58px;
   z-index: 20;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 #leftPanel {
@@ -483,6 +498,8 @@ body[data-role="supervisor"] #leftPanel {
 
 /* Cards */
 .card {
+  transition: border-color 0.18s ease, background 0.18s ease, transform 0.18s ease;
+
   border: 1px solid var(--edge);
   border-radius: 9px;
   padding: 8px 10px;
@@ -877,6 +894,19 @@ body.flat .glass {
   background: rgba(7, 15, 32, 0.95);
 }
 
+/* Mobile-only chrome is hidden on desktop so the >=1024px layout stays unchanged. */
+.mobile-only { display: none; }
+.ops-banner-toggle { display: none; }
+
+/* Forced desktop layout on a narrow phone: wide canvas the user can pan. */
+html.force-desktop,
+body.force-desktop {
+  min-width: 1280px;
+  width: 1280px;
+  height: 100%;
+  overflow: auto;
+}
+
 /* ==================== RESPONSIVE BREAKPOINTS ==================== */
 @media (max-width: 1180px) {
   #leftPanel { width: 310px; }
@@ -885,26 +915,338 @@ body.flat .glass {
   .legend-swatches { display: none; }
 }
 
-@media (max-width: 860px) {
-  .ops-banner {
-    top: 86px;
-    font-size: 10px;
-    padding: 4px 8px;
+/* Additive mobile layout only. Desktop (>=1024px), including the 1180px tweaks above, is unchanged. */
+@media (max-width: 1023px) {
+  body:not(.force-desktop) {
+    min-height: 100dvh;
   }
-  #leftPanel, #rightPanel {
-    top: auto;
-    bottom: 50px;
-    width: calc(100% - 16px) !important;
+
+  body:not(.force-desktop) .topbar {
+    top: env(safe-area-inset-top, 0px);
     left: 8px;
     right: 8px;
-    height: 44vh;
+    padding: 5px 8px;
+    gap: 8px;
+    flex-wrap: nowrap;
+    align-items: center;
+    min-height: 46px;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
-  body[data-mobile-drawer="right"] #leftPanel { display: none; }
-  body:not([data-mobile-drawer="right"]) #rightPanel { display: none; }
-  .mobile-drawer-switch { display: inline-flex !important; }
-  .watchlist-bar {
-    top: 132px;
-    left: 10px;
-    right: 10px;
+  body:not(.force-desktop) .katina-logo svg { height: 22px; }
+  body:not(.force-desktop) .brand-wrap {
+    border-right: none;
+    padding-right: 0;
+    gap: 6px;
+    flex-shrink: 0;
   }
+  body:not(.force-desktop) .search-box {
+    flex: 1 1 auto;
+    max-width: none;
+    min-width: 0;
+  }
+  body:not(.force-desktop) .search-kbd { display: none; }
+
+  /* On desktop, command-cluster is display:contents so wrapping matches the original header. */
+  body:not(.force-desktop) .command-cluster {
+    display: none;
+    position: fixed;
+    left: 8px;
+    right: 8px;
+    bottom: calc(58px + env(safe-area-inset-bottom, 0px));
+    top: auto;
+    z-index: 40;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 12px;
+    max-height: min(62vh, 520px);
+    overflow: auto;
+    background: var(--surface-strong);
+    border: 1px solid var(--edge-bright);
+    border-radius: 14px;
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.65);
+  }
+  body:not(.force-desktop)[data-mobile-panel="controls"] .command-cluster {
+    display: flex;
+  }
+  body:not(.force-desktop)[data-mobile-panel="controls"] .command-cluster .seg-group,
+  body:not(.force-desktop)[data-mobile-panel="controls"] .command-cluster .playback-bar,
+  body:not(.force-desktop)[data-mobile-panel="controls"] .command-cluster .auth-cluster {
+    flex-wrap: wrap;
+  }
+  body:not(.force-desktop) #desktopViewBtn.mobile-only {
+    display: inline-flex;
+    align-self: flex-start;
+  }
+
+  body:not(.force-desktop) .ops-banner {
+    top: calc(52px + env(safe-area-inset-top, 0px));
+    left: 8px;
+    right: 8px;
+    font-size: 10px;
+    padding: 3px 8px;
+    gap: 6px;
+    align-items: center;
+  }
+  body:not(.force-desktop):not(.banner-expanded) .ops-banner {
+    max-height: 32px;
+    overflow: hidden;
+  }
+  body:not(.force-desktop):not(.banner-expanded) #opsBannerText {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+  }
+  body:not(.force-desktop) .ops-banner-tag {
+    font-size: 8.5px;
+    padding: 1px 5px;
+  }
+  body:not(.force-desktop) .ops-banner-toggle.mobile-only {
+    display: inline-flex;
+    flex-shrink: 0;
+    background: transparent;
+    color: var(--cyan);
+    border: 1px solid rgba(0, 229, 255, 0.35);
+    border-radius: 999px;
+    padding: 0 7px;
+    font-size: 10px;
+    font-weight: 600;
+  }
+
+  body:not(.force-desktop) .watchlist-bar {
+    top: calc(86px + env(safe-area-inset-top, 0px));
+    left: 8px;
+    right: 8px;
+    max-height: 52px;
+    overflow: auto;
+  }
+
+  /* Panels and the layer dock start closed so the map is full-screen. */
+  body:not(.force-desktop) #leftPanel,
+  body:not(.force-desktop) #rightPanel {
+    top: auto;
+    left: 8px;
+    right: 8px;
+    width: auto !important;
+    height: min(62vh, 560px);
+    bottom: calc(58px + env(safe-area-inset-bottom, 0px));
+    transform: translateY(120%);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    z-index: 40;
+    transition: transform 0.2s ease, opacity 0.2s ease;
+  }
+  body:not(.force-desktop)[data-mobile-panel="left"] #leftPanel,
+  body:not(.force-desktop)[data-mobile-panel="right"] #rightPanel {
+    transform: none;
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  body:not(.force-desktop) #bottomDock {
+    display: none;
+    visibility: hidden;
+    position: fixed;
+    left: 8px;
+    right: 8px;
+    top: auto;
+    bottom: calc(58px + env(safe-area-inset-bottom, 0px));
+    z-index: 40;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+    max-height: min(62vh, 520px);
+    overflow: auto;
+    padding: 12px;
+  }
+  body:not(.force-desktop)[data-mobile-panel="layers"] #bottomDock {
+    display: flex;
+    visibility: visible;
+  }
+  body:not(.force-desktop)[data-mobile-panel="layers"] #bottomDock .layer-toggles,
+  body:not(.force-desktop)[data-mobile-panel="layers"] #bottomDock .filter-group {
+    border-left: none;
+    padding-left: 0;
+    width: 100%;
+  }
+
+  body:not(.force-desktop) .mobile-nav.mobile-only {
+    display: flex;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 45;
+    gap: 4px;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+    background: var(--surface-strong);
+    border-top: 1px solid var(--edge);
+    justify-content: space-around;
+    align-items: stretch;
+  }
+  body:not(.force-desktop) .mobile-nav button {
+    flex: 1;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--dim);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 8px 4px;
+    border-radius: 9px;
+  }
+  body:not(.force-desktop) .mobile-nav button.active {
+    color: var(--white);
+    border-color: var(--edge-bright);
+    background: rgba(0, 229, 255, 0.14);
+  }
+
+  body:not(.force-desktop) .mobile-sheet-backdrop.mobile-only {
+    display: none;
+    position: fixed;
+    inset: 0;
+    top: calc(var(--topbar-h, 56px) + var(--banner-h, 28px) + env(safe-area-inset-top, 0px));
+    z-index: 34;
+    background: rgba(2, 6, 18, 0.35);
+  }
+  body:not(.force-desktop)[data-mobile-panel] .mobile-sheet-backdrop.mobile-only {
+    display: block;
+  }
+
+  body:not(.force-desktop) .toast {
+    bottom: calc(66px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* Desktop command cluster must not create a flex item of its own. */
+.command-cluster { display: contents; }
+
+
+/* ==================== DESKTOP VISUAL POLISH ==================== */
+.legend-swatches {
+  font-size: 11.5px;
+  gap: 14px;
+  letter-spacing: 0.2px;
+}
+.legend-swatches .sw {
+  width: 10px;
+  height: 10px;
+  box-shadow: 0 0 0 1px rgba(255,255,255,0.12);
+}
+
+.route-hud {
+  position: absolute;
+  left: 50%;
+  bottom: 72px;
+  transform: translateX(-50%);
+  z-index: 28;
+  display: flex;
+  gap: 8px;
+  pointer-events: none;
+}
+.route-chip {
+  pointer-events: none;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  white-space: nowrap;
+  background: rgba(5, 12, 26, 0.92);
+  border: 1px solid rgba(0, 229, 255, 0.45);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45), 0 0 18px rgba(0, 229, 255, 0.12);
+  color: var(--white);
+  font-size: 12px;
+  letter-spacing: 0.2px;
+}
+.route-chip b { color: var(--cyan); font-family: var(--mono); font-weight: 700; }
+.route-chip .dim { color: var(--dim); font-size: 11px; }
+
+.radio-dock {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  padding-left: 10px;
+  border-left: 1px solid var(--edge);
+  flex-wrap: wrap;
+}
+.radio-badge {
+  font: 700 9px var(--mono);
+  letter-spacing: 0.6px;
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  border-radius: 999px;
+  padding: 2px 7px;
+  white-space: nowrap;
+}
+.radio-vol-label { display: inline-flex; align-items: center; gap: 4px; }
+.radio-dock input[type="range"] { width: 72px; accent-color: var(--cyan); }
+.liveatc-link {
+  color: var(--cyan);
+  font-size: 11px;
+  font-weight: 600;
+  text-decoration: none;
+  border-bottom: 1px dotted rgba(0, 229, 255, 0.5);
+}
+.liveatc-link:hover { color: #fff; }
+
+.radio-captions {
+  position: absolute;
+  left: 50%;
+  bottom: 114px;
+  transform: translateX(-50%);
+  z-index: 28;
+  max-width: min(640px, 70vw);
+  padding: 6px 14px;
+  border-radius: 10px;
+  background: rgba(5, 12, 26, 0.9);
+  border: 1px solid rgba(148, 185, 232, 0.22);
+  color: #e2e8f0;
+  font: 12.5px/1.4 var(--sans);
+  text-align: center;
+  pointer-events: none;
+}
+.radio-captions .who {
+  font: 700 10px var(--mono);
+  letter-spacing: 0.5px;
+  color: var(--cyan);
+  margin-right: 6px;
+}
+
+.deck-tooltip.katina-tip,
+.katina-tip {
+  font-family: var(--sans) !important;
+  background: rgba(5, 12, 26, 0.94) !important;
+  border: 1px solid rgba(0, 229, 255, 0.35) !important;
+  border-radius: 10px !important;
+  box-shadow: 0 16px 40px rgba(0,0,0,0.55) !important;
+  color: #f8fafc !important;
+  padding: 8px 11px !important;
+  min-width: 160px;
+}
+.katina-tip .tip-cs { font: 700 13px var(--mono); color: #fff; }
+.katina-tip .tip-meta { color: #94a3b8; font-size: 11px; margin-top: 2px; }
+.katina-tip .tip-row { display: flex; justify-content: space-between; gap: 14px; margin-top: 4px; font-size: 11.5px; }
+.katina-tip .tip-row b { color: var(--cyan); font-family: var(--mono); }
+
+/* Make default deck tooltip inherit the theme when it is a plain popup */
+.deck-tooltip {
+  font-family: var(--sans) !important;
+  background: rgba(5, 12, 26, 0.94) !important;
+  border: 1px solid rgba(0, 229, 255, 0.35) !important;
+  border-radius: 10px !important;
+  color: #f8fafc !important;
+  padding: 8px 11px !important;
+}
+
+@media (max-width: 1023px) {
+  body:not(.force-desktop) .route-hud { bottom: calc(70px + env(safe-area-inset-bottom, 0px)); }
+  body:not(.force-desktop) .radio-captions { bottom: calc(108px + env(safe-area-inset-bottom, 0px)); max-width: 92vw; }
+  body:not(.force-desktop) .radio-dock { margin-left: 0; border-left: none; padding-left: 0; }
 }

@@ -2,11 +2,15 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <title>KATINA — Operational Airspace &amp; Flight Intelligence</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23040814'/%3E%3Cpath d='M32 10 L35 25 L52 33 L52 37 L35 33 L35 46 L42 51 L42 54 L32 51 L22 54 L22 51 L29 46 L29 33 L12 37 L12 33 L29 25 Z' fill='%23ffffff'/%3E%3Cpath d='M8 50 Q32 36 56 50' fill='none' stroke='%2300e5ff' stroke-width='3'/%3E%3C/svg%3E" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
 <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.6.0/dist/maplibre-gl.css" />
 <link rel="stylesheet" href="style.css" />
+<link rel="preload" as="image" href="media/aircraft-icons.png" />
 <script src="https://unpkg.com/maplibre-gl@5.6.0/dist/maplibre-gl.js"></script>
 <script src="https://unpkg.com/deck.gl@9.1.14/dist.min.js"></script>
 </head>
@@ -44,6 +48,7 @@
     </span>
   </div>
 
+  <div id="commandCluster" class="command-cluster">
   <!-- Mode Switcher: Live / Replay / Scenario Simulator -->
   <div class="seg-group" role="tablist" aria-label="Operating Mode">
     <button type="button" class="seg-btn" id="modeLive" data-mode="live">Live ADS-B</button>
@@ -83,13 +88,32 @@
     <button type="button" id="authBtn" title="Operator sign-in / API key">Auth</button>
     <button type="button" id="shareBtn" class="btn-cyan" title="Copy shareable deep link">Share</button>
     <button type="button" id="mobileSwitchBtn" class="mobile-drawer-switch hidden" title="Switch console drawer">Panels</button>
+    <button type="button" class="mobile-only" id="desktopViewBtn" aria-pressed="false">Desktop view</button>
+  </div>
   </div>
 </header>
+<script>
+(function () {
+  try {
+    if (localStorage.getItem('katina_desktop_view') === '1' && window.matchMedia('(max-width: 1023px)').matches) {
+      document.documentElement.classList.add('force-desktop');
+      document.body.classList.add('force-desktop');
+      return;
+    }
+  } catch (e) {}
+  if (window.matchMedia('(max-width: 1023px)').matches) {
+    var topbar = document.getElementById('topbar');
+    var search = document.getElementById('searchWrap');
+    if (topbar && search) topbar.appendChild(search);
+  }
+})();
+</script>
 
 <!-- ==================== MANDATORY OPERATIONAL STATUS BANNER ==================== -->
 <div class="ops-banner" id="opsBanner" role="note">
-  <span class="ops-banner-tag">ADVISORY ONLY</span>
+  <span class="ops-banner-tag">LIVE-OPS READY · CERTIFICATION PENDING</span>
   <span id="opsBannerText">Katina is built for live operations. It connects through standard connectors to certified surveillance and flight data (FAA SWIM, ASTERIX radar, airline and airport ops systems) and runs on its own or alongside existing systems. Live operational use requires certification and approval by the relevant aviation authority, which Katina has not yet received. A qualified controller always stays in command. Public demos use open ADS-B data, which can be incomplete or delayed.</span>
+  <button type="button" class="ops-banner-toggle mobile-only" id="opsBannerToggle" aria-expanded="false" aria-controls="opsBannerText" title="Show full operational status">More</button>
 </div>
 
 <!-- ==================== PINNED WATCHLIST BAR ==================== -->
@@ -344,13 +368,33 @@
     <button type="button" class="tiny" id="fResetBtn">Clear</button>
   </div>
 
-  <div class="legend-swatches">
-    <span><i class="sw" style="background:#ef4444"></i>7500/7600/7700</span>
-    <span><i class="sw" style="background:#f59e0b"></i>Conflict/TFR</span>
-    <span><i class="sw" style="background:#00e5ff"></i>Selected/Trajectory</span>
-    <span><i class="sw" style="background:#38bdf8"></i>Cruise</span>
+  <div class="legend-swatches" id="legendSwatches">
+    <span><i class="sw" style="background:#ef4444"></i>Emergency</span>
+    <span><i class="sw" style="background:#f59e0b"></i>Conflict / TFR</span>
+    <span><i class="sw" style="background:#00e5ff"></i>Selected route</span>
+    <span><i class="sw" style="background:#e2e8f0"></i>Aircraft by type</span>
+  </div>
+
+  <div class="radio-dock" id="radioDock" title="Synthesized ATC radio — not a live ATC recording">
+    <span class="radio-badge">SYNTHESIZED AUDIO</span>
+    <button type="button" id="radioPlayBtn" class="btn-cyan" aria-pressed="false">Radio</button>
+    <label class="tiny dim radio-vol-label">Vol
+      <input type="range" id="radioVolume" min="0" max="1" step="0.05" value="0.8" aria-label="Synthesized radio volume" />
+    </label>
+    <select id="radioFreq" aria-label="Radio frequency">
+      <option value="auto">Auto frequency</option>
+      <option value="GUARD">121.5 Guard</option>
+      <option value="TWR">Tower</option>
+      <option value="APP">Approach</option>
+      <option value="CTR">Center</option>
+      <option value="GND">Ground</option>
+    </select>
+    <a id="liveAtcLink" class="liveatc-link hidden" href="https://www.liveatc.net/" target="_blank" rel="noopener noreferrer">Listen on LiveATC</a>
   </div>
 </footer>
+
+<div id="routeHud" class="route-hud hidden" aria-live="polite"></div>
+<div id="radioCaptions" class="radio-captions hidden" aria-live="polite"></div>
 
 <!-- ==================== AUTH & RBAC MODAL ==================== -->
 <div class="modal-backdrop hidden" id="authModal" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
@@ -396,6 +440,16 @@
 </div>
 
 <div class="toast hidden" id="toast" role="status"></div>
+
+<div id="mobileSheetBackdrop" class="mobile-sheet-backdrop mobile-only" aria-hidden="true"></div>
+<nav class="mobile-nav mobile-only" id="mobileNav" aria-label="Mobile console">
+  <button type="button" data-mobile-panel="left" id="mobileOpsBtn">Ops</button>
+  <button type="button" data-mobile-panel="right" id="mobileFlightBtn">Flight</button>
+  <button type="button" data-mobile-panel="layers" id="mobileLayersBtn">Layers</button>
+  <button type="button" data-mobile-panel="controls" id="mobileControlsBtn">Controls</button>
+  <button type="button" id="mobilePlayBtn" title="Play or pause replay">Play</button>
+</nav>
+
 
 <script src="static_engine.js"></script>
 <script src="app.js"></script>

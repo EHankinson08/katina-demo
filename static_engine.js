@@ -179,8 +179,9 @@
       const us = decodeUsN(parseInt(hx, 16));
       if (us) return us;
       const seed = fnvHash(hx);
-      const s3 = US_CHARS[seed % 24] + US_CHARS[(seed >> 5) % 24] + US_CHARS[(seed >> 10) % 24];
-      const s4 = s3 + US_CHARS[(seed >> 15) % 24];
+      const ch = (n) => US_CHARS[n % US_CHARS.length] || 'X';
+      const s3 = ch(seed) + ch(seed >> 5) + ch(seed >> 10);
+      const s4 = s3 + ch(seed >> 15);
       const p2 = hx.slice(0, 2);
       if (['40', '41', '42', '43'].includes(p2)) return 'G-' + s4;
       if (p2 === 'e4') return 'PR-' + s3;
